@@ -1,0 +1,118 @@
+# PR Radar
+
+A compact, read-only dashboard for open pull requests across a manually selected set of GitHub repositories.
+
+Source: <https://github.com/insoln/pr-radar> · Image: `ghcr.io/insoln/pr-radar`
+
+## Security boundary
+
+PR Radar has **no built-in authentication** and shows private repository metadata. Whoever can reach the HTTP port can read and change its configuration. Only run it on a trusted network or behind an authenticating reverse proxy (for example an mTLS-verified ingress). Any public deployment must be protected by an authentication gate such as verified client certificates.
+
+## Run
+
+```bash
+docker compose up -d --build
+```
+
+Open <http://localhost:4177>, choose **Settings**, and save a fine-grained GitHub PAT. Search for repositories and add them from the UI. Settings and cached PR state persist in the `github-dashboard-data` Docker volume.
+
+The PAT should have read access to repository metadata, pull requests, and checks/statuses for only the repositories being monitored. The application never performs GitHub mutations. A token entered in the UI is encrypted with a locally generated key stored in the same protected volume.
+
+In a managed deployment, provide `GITHUB_TOKEN` and a stable `DASHBOARD_SECRET` from a secret store. `GITHUB_TOKEN` takes precedence over a UI token and disables UI token replacement. Never rotate `DASHBOARD_SECRET` independently: existing locally encrypted credentials would become unreadable.
+
+## Status model
+
+- **Red:** failing CI, merge conflict, or changes requested.
+- **Yellow:** review required, CI pending/expected, GitHub reports blocked/behind/unknown, or unresolved current review threads.
+- **Green:** no observed blockers and ready to merge.
+- **Orange:** green state with no PR activity for 24 hours.
+- **Gray:** draft.
+
+GitHub does not expose a canonical list of every merge blocker. The dashboard combines GitHub's aggregate merge state with observed checks, review decision, conflicts, and review threads.
+
+## Development
+
+Requires Node.js 22 and native build prerequisites for `better-sqlite3`.
+
+```bash
+npm install
+npm test
+npm start
+```
+
+Environment variables:
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `PORT` | `4177` | HTTP port |
+| `DATA_DIR` | `./data` | SQLite and encryption key directory |
+| `POLL_INTERVAL_MS` | `60000` | GitHub polling interval |
+| `DASHBOARD_SECRET` | generated | Stable key material for encrypted local credentials |
+| `GITHUB_TOKEN` | — | Deployment-managed GitHub PAT; disables token changes through the UI |
+
+Health endpoint: `GET /health`. Live browser updates use server-sent events at `GET /api/events`.
+
+## Kubernetes
+
+Deploy one replica with a persistent `/app/data` volume (PR Radar keeps its repository list and cache in SQLite), and provide two Secret keys — `github-token` and `dashboard-secret` — as `GITHUB_TOKEN` and `DASHBOARD_SECRET`. Put PR Radar behind an authenticating ingress: it has no built-in authentication. An example manifest set for a generic namespace is shown below; adapt names, TLS, and auth to your cluster.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pr-radar
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pr-radar
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pr-radar
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pr-radar
+          image: ghcr.io/insoln/pr-radar:v0.1.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 4177
+          env:
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: pr-radar-secrets
+                  key: github-token
+            - name: DASHBOARD_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: pr-radar-secrets
+                  key: dashboard-secret
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: pr-radar-data
+```
+
+Never commit real Secret values or your cluster-specific TLS/auth configuration.
