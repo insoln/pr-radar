@@ -40,6 +40,7 @@ export async function fetchPullRequests(token, nameWithOwner) {
         pageInfo { hasNextPage endCursor }
         nodes {
           number title url isDraft updatedAt createdAt headRefOid
+          baseRefName
           author { login avatarUrl }
           mergeable mergeStateStatus reviewDecision
           reviewRequests(first:20) {
