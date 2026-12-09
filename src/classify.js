@@ -4,13 +4,14 @@ export function reviewStatus(pr, viewerLogin) {
   const requests = pr.reviewRequests ?? [];
   const users = requests.filter(request => request.type === 'user').map(request => request.login);
   const teams = requests.filter(request => request.type === 'team').map(request => request.login);
+  const bots = requests.filter(request => request.type === 'bot').map(request => request.login);
   const requestedFromViewer = Boolean(viewerLogin) && users.some(login => login.toLowerCase() === viewerLogin.toLowerCase());
 
   if (pr.reviewDecision === 'CHANGES_REQUESTED') return { level: 'error', label: 'CHANGES REQUESTED', title: 'Changes requested' };
   if (requestedFromViewer) return { level: 'attention', label: 'YOUR REVIEW', title: `Review requested from @${viewerLogin}` };
   if (pr.reviewDecision === 'APPROVED') return { level: 'ready', label: 'APPROVED', title: 'Required review approved' };
-  if (users.length || teams.length) {
-    const reviewers = [...users.map(login => `@${login}`), ...teams.map(login => `@${login}`)];
+  if (users.length || teams.length || bots.length) {
+    const reviewers = [...users, ...teams, ...bots].map(login => `@${login}`);
     return { level: 'requested', label: `REVIEW ${reviewers[0]}${reviewers.length > 1 ? ` +${reviewers.length - 1}` : ''}`, title: `Waiting for ${reviewers.join(', ')}` };
   }
   if (pr.reviewDecision === 'REVIEW_REQUIRED') return { level: 'waiting', label: 'REVIEW REQUIRED', title: 'Review required; no reviewer is currently requested' };
@@ -31,8 +32,7 @@ export function classify(pr, now = Date.now(), staleHours = 24, viewerLogin = nu
   if (pr.isDraft) return { level: 'muted', label: 'Draft', reasons: ['draft', ...reasons] };
   if (reasons.length) return { level: 'error', label: 'Needs action', reasons };
 
-  if (personalReview.level === 'attention') reasons.push(personalReview.title);
-  else if (review === 'REVIEW_REQUIRED') reasons.push(personalReview.title);
+  if (personalReview.level === 'attention' || review === 'REVIEW_REQUIRED') reasons.push(personalReview.title);
   if (ci === 'PENDING' || ci === 'EXPECTED') reasons.push(ci === 'PENDING' ? 'CI running' : 'checks expected');
   if (merge === 'UNKNOWN' || state === 'UNKNOWN') reasons.push('merge state unknown');
   if (state === 'BEHIND') reasons.push('branch behind base');

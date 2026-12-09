@@ -12,31 +12,28 @@ function summarizeChecks(rollup) {
   return { total: rollup?.contexts?.totalCount ?? 0, queued, running };
 }
 
-function requestSignal({ timeoutMs = DEFAULT_TIMEOUT_MS, signal } = {}) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
-
 async function query(token, query, variables = {}, options = {}) {
+  const { timeoutMs, signal } = options ?? {};
+  const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(Math.trunc(timeoutMs), 2_147_483_647) : DEFAULT_TIMEOUT_MS;
+  const timeout = AbortSignal.timeout(ms);
   const response = await fetch(API, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'User-Agent': 'pr-radar' },
     body: JSON.stringify({ query, variables }),
-    signal: requestSignal(options)
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout
   });
-  const text = await response.text();
-  let body = null;
-  if (text) {
-    try { body = JSON.parse(text); } catch { body = null; }
-  }
+  let body;
+  try { body = JSON.parse(await response.text()); } catch {}
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    throw new Error(response.ok
-      ? `GitHub returned ${response.status} with invalid JSON`
-      : `GitHub returned ${response.status} (non-JSON response)`);
+    throw new Error(`GitHub returned ${response.status} (non-JSON response)`);
   }
-  const errors = Array.isArray(body.errors) ? body.errors.map(e => e.message).filter(Boolean).join('; ') : '';
-  if (!response.ok || errors) {
+  const hasErrors = Array.isArray(body.errors) && body.errors.length > 0;
+  const errors = hasErrors ? body.errors.map(e => e?.message || e?.type).filter(Boolean).join('; ') : '';
+  if (!response.ok || hasErrors) {
     throw new Error(errors || (body.message ? `GitHub returned ${response.status}: ${body.message}` : `GitHub returned ${response.status}`));
+  }
+  if (!body.data || typeof body.data !== 'object' || Array.isArray(body.data)) {
+    throw new Error(`GitHub returned ${response.status} without GraphQL data`);
   }
   return body.data;
 }
@@ -64,7 +61,7 @@ const PR_FIELDS = `
         __typename
         ... on User { login }
         ... on Bot { login }
-        ... on Team { name slug organization { login } }
+        ... on Team { slug organization { login } }
       }
     }
   }
@@ -86,17 +83,13 @@ function mapPr(pr) {
     ...pr,
     ciState: pr.statusCheckRollup?.state ?? 'NONE',
     checks: summarizeChecks(pr.statusCheckRollup),
-    reviewRequests: (pr.reviewRequests?.nodes ?? []).map(({ requestedReviewer }) => {
-      if (!requestedReviewer) return null;
-      if (requestedReviewer.__typename === 'Bot' && requestedReviewer.login) return { type: 'bot', login: requestedReviewer.login };
-      if (requestedReviewer.slug) {
-        const org = requestedReviewer.organization?.login;
-        return { type: 'team', login: org ? `${org}/${requestedReviewer.slug}` : requestedReviewer.slug };
-      }
-      if (requestedReviewer.login) return { type: 'user', login: requestedReviewer.login };
+    reviewRequests: (pr.reviewRequests?.nodes ?? []).map(node => {
+      const r = node?.requestedReviewer;
+      if (r?.login) return { type: r.__typename === 'Bot' ? 'bot' : 'user', login: r.login };
+      if (r?.slug) return { type: 'team', login: r.organization?.login ? `${r.organization.login}/${r.slug}` : r.slug };
       return null;
     }).filter(Boolean),
-    unresolvedThreads: (pr.reviewThreads?.nodes ?? []).filter(t => !t.isResolved && !t.isOutdated).length,
+    unresolvedThreads: (pr.reviewThreads?.nodes ?? []).filter(t => t && !t.isResolved && !t.isOutdated).length,
     statusCheckRollup: undefined,
     reviewThreads: undefined
   };
@@ -122,7 +115,7 @@ export async function fetchPullRequests(token, nameWithOwner, options) {
     }`, { owner, name, cursor }, options);
     if (!data.repository) throw new Error(`Repository ${nameWithOwner} not found or inaccessible`);
     const connection = data.repository.pullRequests;
-    prs.push(...connection.nodes.map(mapPr));
+    prs.push(...connection.nodes.filter(Boolean).map(mapPr));
     rateLimit = data.rateLimit;
     cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
     pages += 1;
