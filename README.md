@@ -23,7 +23,8 @@ In a managed deployment, provide `GITHUB_TOKEN` and a stable `DASHBOARD_SECRET` 
 ## Status model
 
 - **Red:** failing CI, merge conflict, or changes requested.
-- **Yellow:** review required, CI pending/expected, GitHub reports blocked/behind/unknown, or unresolved current review threads.
+- **Purple:** **Needs your review** (`attention`) — your review is directly requested on a non-draft PR with no red blockers.
+- **Yellow:** review required, CI pending/expected, GitHub reports blocked/behind/unstable/hooks/unknown, or unresolved current review threads.
 - **Green:** no observed blockers and ready to merge.
 - **Orange:** green state with no PR activity for 24 hours.
 - **Gray:** draft.
