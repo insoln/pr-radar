@@ -4,7 +4,7 @@ services:
     container_name: github-dashboard
     restart: unless-stopped
     ports:
-      - "4177:4177"
+      - "127.0.0.1:4177:4177"
     volumes:
       - github-dashboard-data:/app/data
     environment:

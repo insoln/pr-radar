@@ -1,7 +1,5 @@
 node_modules
 .git
 .claude
-.playwright-mcp
 data
-dashboard-after.png
 npm-debug.log
