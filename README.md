@@ -23,7 +23,8 @@ In a managed deployment, provide `GITHUB_TOKEN` and a stable `DASHBOARD_SECRET` 
 ## Status model
 
 - **Red:** failing CI, merge conflict, or changes requested.
-- **Yellow:** review required, CI pending/expected, GitHub reports blocked/behind/unknown, or unresolved current review threads.
+- **Purple:** **Needs your review** (`attention`) — your review is directly requested on a non-draft PR with no red blockers.
+- **Yellow:** review required, CI pending/expected, GitHub reports blocked/behind/unstable/hooks/unknown, or unresolved current review threads.
 - **Green:** no observed blockers and ready to merge.
 - **Orange:** green state with no PR activity for 24 hours.
 - **Gray:** draft.
@@ -90,8 +91,12 @@ spec:
           image: ghcr.io/insoln/pr-radar:v0.1.0
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
           ports:
             - name: http
               containerPort: 4177
@@ -109,6 +114,10 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /app/data
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            httpGet: { path: /health, port: http }
           readinessProbe:
             httpGet: { path: /health, port: http }
           livenessProbe:
@@ -117,6 +126,8 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: pr-radar-data
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
 ```
 
 Never commit real Secret values or your cluster-specific TLS/auth configuration.
