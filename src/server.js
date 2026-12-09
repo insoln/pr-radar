@@ -9,6 +9,45 @@ import { secretStore } from './secrets.js';
 import { managedToken as readManagedToken, resolveToken, tokenMutationError } from './token-policy.js';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'",
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer'
+};
+
+export function parsePort(value, fallback = 4177) {
+  const text = String(value ?? '').trim();
+  if (!/^\d+$/.test(text)) return fallback;
+  const port = Number(text);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : fallback;
+}
+
+function isValidRepository(repo) {
+  if (!REPO_PATTERN.test(repo)) return false;
+  const [owner, name] = repo.split('/');
+  return owner !== '.' && owner !== '..' && name !== '.' && name !== '..';
+}
+
+function csrfProtection(req, res, next) {
+  if (req.method !== 'POST' && req.method !== 'DELETE') return next();
+  const fetchSite = req.get('sec-fetch-site');
+  if (fetchSite && fetchSite.toLowerCase() === 'cross-site') {
+    return res.status(403).json({ error: 'Cross-site request blocked' });
+  }
+  const origin = req.get('origin');
+  if (origin) {
+    let originHost;
+    try { originHost = new URL(origin).host; }
+    catch { return res.status(403).json({ error: 'Cross-site request blocked' }); }
+    const host = req.get('host');
+    if (!host || originHost.toLowerCase() !== host.toLowerCase()) {
+      return res.status(403).json({ error: 'Cross-site request blocked' });
+    }
+  }
+  return next();
+}
 
 export function createDashboard({
   env = process.env,
@@ -16,7 +55,7 @@ export function createDashboard({
   publicDir = path.join(root, 'public'),
   now = Date.now,
   db = openDb(path.join(dataDir, 'dashboard.sqlite')),
-  secrets = secretStore(dataDir),
+  secrets = secretStore(dataDir, env),
   managedToken: rawManaged = env.GITHUB_TOKEN,
   github: ghOverrides,
   ...pollerOpts
@@ -32,8 +71,39 @@ export function createDashboard({
   let managedTokenValidated = false;
   let closing = null;
 
-  const persistedToken = () => { try { return secrets.decrypt(db.getSetting('github_token')); } catch { return null; } };
-  const token = () => resolveToken(managedToken, persistedToken());
+  let cachedPersistedToken = null;
+  let persistedTokenLoaded = false;
+  let decryptWarned = false;
+
+  const invalidateTokenCache = () => {
+    cachedPersistedToken = null;
+    persistedTokenLoaded = false;
+    decryptWarned = false;
+  };
+  const persistedToken = () => {
+    if (persistedTokenLoaded) return cachedPersistedToken;
+    const raw = db.getSetting('github_token');
+    if (!raw) {
+      cachedPersistedToken = null;
+      persistedTokenLoaded = true;
+      return null;
+    }
+    try {
+      cachedPersistedToken = secrets.decrypt(raw);
+      persistedTokenLoaded = true;
+      decryptWarned = false;
+      return cachedPersistedToken;
+    } catch (error) {
+      if (!decryptWarned) {
+        decryptWarned = true;
+        console.error(`Failed to decrypt persisted GitHub token: ${error.message}`);
+      }
+      cachedPersistedToken = null;
+      persistedTokenLoaded = true;
+      return null;
+    }
+  };
+  const token = () => (managedToken ? resolveToken(managedToken, null) : resolveToken(managedToken, persistedToken()));
   const dropClient = client => { if (clients.delete(client)) poller.onClientDisconnect(); };
   const isClosed = (res, req) => res.writableEnded || res.destroyed || res.closed || Boolean(req?.destroyed);
 
@@ -87,7 +157,20 @@ export function createDashboard({
 
   const poller = createPoller({ ...pollerOpts, ...parsePollConfig(env, pollerOpts), refresh, initialLastRefreshAt: lastUpdate, now });
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => { res.set(SECURITY_HEADERS); next(); });
+  app.use('/api', csrfProtection);
   app.use(express.json({ limit: '32kb' }));
+  app.use((err, _req, res, next) => {
+    if (!err) return next();
+    if (err.type === 'entity.too.large' || err.status === 413) {
+      return res.status(413).json({ error: 'Request body too large' });
+    }
+    if (err.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+      return res.status(400).json({ error: 'Invalid JSON body' });
+    }
+    return next(err);
+  });
   app.use(express.static(publicDir));
 
   app.get('/health', (_req, res) => res.json({
@@ -107,13 +190,14 @@ export function createDashboard({
   app.post('/api/token', async (req, res) => {
     const mutationError = tokenMutationError(managedToken);
     if (mutationError) return res.status(409).json({ error: mutationError });
-    const pat = String(req.body.token || '').trim();
+    const pat = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
     if (!pat) return res.status(400).json({ error: 'Token is required' });
     try {
       const identity = await github.viewer(pat);
       viewerLogin = identity.viewer.login;
       db.setSetting('github_token', secrets.encrypt(pat));
       db.setSetting('viewer_login', viewerLogin);
+      invalidateTokenCache();
       rateLimit = identity.rateLimit;
       lastError = null;
       res.json({ login: viewerLogin });
@@ -126,14 +210,16 @@ export function createDashboard({
     catch (error) { res.status(502).json({ error: error.message }); }
   });
   app.post('/api/repositories', (req, res) => {
-    const repo = String(req.body.repository || '').trim();
-    if (!/^[^/]+\/[^/]+$/.test(repo)) return res.status(400).json({ error: 'Use owner/repository' });
+    const repo = typeof req.body?.repository === 'string' ? req.body.repository.trim() : '';
+    if (!isValidRepository(repo)) return res.status(400).json({ error: 'Use owner/repository' });
     db.addRepo(repo);
     res.status(201).json({ repository: repo });
     if (token()) void poller.triggerRefresh(); else broadcast();
   });
   app.delete('/api/repositories/:owner/:name', (req, res) => {
-    db.removeRepo(`${req.params.owner}/${req.params.name}`);
+    const repo = `${req.params.owner}/${req.params.name}`;
+    if (!isValidRepository(repo)) return res.status(400).json({ error: 'Use owner/repository' });
+    db.removeRepo(repo);
     broadcast();
     res.status(204).end();
   });
@@ -157,7 +243,7 @@ export function createDashboard({
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const port = Number(process.env.PORT || 4177);
+  const port = parsePort(process.env.PORT, 4177);
   const { app, poller, close } = createDashboard();
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`GitHub Dashboard listening on http://0.0.0.0:${port}`);

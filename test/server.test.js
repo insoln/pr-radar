@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createDashboard } from '../src/server.js';
+import { createDashboard, parsePort } from '../src/server.js';
 
 const flush = () => new Promise(r => setImmediate(r));
 function createFakeClock(start = Date.parse('2026-12-09T20:00:00.000Z')) {
@@ -225,4 +225,190 @@ test('handles unconfigured token, POST /api/token, and queued POST /api/reposito
   assert.equal(withTwo.repos['acme/two'][0].title, 'acme/two');
   assert.equal((await slow.json('/api/repositories/acme/two', { method: 'DELETE' })).status, 204);
   assert.equal((await slowClient.nextEvent()).repos['acme/two'], undefined);
+});
+
+test('sets security headers and disables x-powered-by on responses', async t => {
+  const { url } = await startServer(t);
+  for (const route of ['/health', '/api/state', '/']) {
+    const res = await fetch(`${url}${route}`);
+    assert.equal(res.headers.get('x-powered-by'), null, `${route}: x-powered-by`);
+    assert.equal(
+      res.headers.get('content-security-policy'),
+      "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'",
+      `${route}: CSP`
+    );
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff', `${route}: nosniff`);
+    assert.equal(res.headers.get('x-frame-options'), 'DENY', `${route}: X-Frame-Options`);
+    assert.equal(res.headers.get('referrer-policy'), 'no-referrer', `${route}: Referrer-Policy`);
+  }
+});
+
+test('enforces CSRF checks on mutating /api/* routes while allowing same-origin requests', async t => {
+  const { url } = await startServer(t, { managedToken: '' });
+
+  // Sec-Fetch-Site: cross-site blocked on POST and DELETE
+  const crossSitePost = await fetch(`${url}/api/refresh`, {
+    method: 'POST',
+    headers: { 'Sec-Fetch-Site': 'cross-site' }
+  });
+  assert.equal(crossSitePost.status, 403);
+  assert.deepEqual(await crossSitePost.json(), { error: 'Cross-site request blocked' });
+
+  const crossSiteDelete = await fetch(`${url}/api/repositories/acme/repo`, {
+    method: 'DELETE',
+    headers: { 'Sec-Fetch-Site': 'cross-site' }
+  });
+  assert.equal(crossSiteDelete.status, 403);
+  assert.deepEqual(await crossSiteDelete.json(), { error: 'Cross-site request blocked' });
+
+  // Mismatched or invalid Origin blocked
+  for (const origin of ['https://evil.example', 'http://127.0.0.1:1', 'null']) {
+    const res = await fetch(`${url}/api/repositories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: origin },
+      body: JSON.stringify({ repository: 'acme/repo' })
+    });
+    assert.equal(res.status, 403, `Origin ${origin}`);
+    assert.deepEqual(await res.json(), { error: 'Cross-site request blocked' });
+  }
+
+  // Same-origin POST and DELETE succeed
+  const sameOriginAdd = await fetch(`${url}/api/repositories`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: url, 'Sec-Fetch-Site': 'same-origin' },
+    body: JSON.stringify({ repository: 'acme/repo' })
+  });
+  assert.equal(sameOriginAdd.status, 201);
+
+  const sameOriginDel = await fetch(`${url}/api/repositories/acme/repo`, {
+    method: 'DELETE',
+    headers: { Origin: url, 'Sec-Fetch-Site': 'same-origin' }
+  });
+  assert.equal(sameOriginDel.status, 204);
+});
+
+test('returns JSON 400/413 for malformed, missing, or oversized bodies and validates repository names', async t => {
+  const { url, json } = await startServer(t, { managedToken: '' });
+
+  // Malformed JSON -> 400 JSON (not 500 HTML)
+  const badJson = await fetch(`${url}/api/repositories`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{"repository":'
+  });
+  assert.equal(badJson.status, 400);
+  assert.match(badJson.headers.get('content-type') || '', /application\/json/);
+  assert.deepEqual(await badJson.json(), { error: 'Invalid JSON body' });
+
+  // Oversized JSON (> 32kb) -> 413 JSON
+  const tooLarge = await fetch(`${url}/api/repositories`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repository: 'a'.repeat(40_000) })
+  });
+  assert.equal(tooLarge.status, 413);
+  assert.match(tooLarge.headers.get('content-type') || '', /application\/json/);
+
+  // Missing body (no Content-Type) -> 400 JSON without TypeError
+  const missingRepo = await fetch(`${url}/api/repositories`, { method: 'POST' });
+  assert.equal(missingRepo.status, 400);
+  assert.deepEqual(await missingRepo.json(), { error: 'Use owner/repository' });
+
+  const missingToken = await fetch(`${url}/api/token`, { method: 'POST' });
+  assert.equal(missingToken.status, 400);
+  assert.deepEqual(await missingToken.json(), { error: 'Token is required' });
+
+  // Strict repository validation
+  for (const invalid of [
+    '',
+    'onlyowner',
+    '/onlyname',
+    'acme/',
+    './repo',
+    '../repo',
+    'acme/.',
+    'acme/..',
+    'acme/repo/extra',
+    'acme/repo?x=1',
+    'acme/bad repo',
+    'acme/repo#hash'
+  ]) {
+    const res = await json('/api/repositories', {
+      method: 'POST',
+      body: JSON.stringify({ repository: invalid })
+    });
+    assert.equal(res.status, 400, `Expected 400 for ${JSON.stringify(invalid)}`);
+    assert.deepEqual(await res.json(), { error: 'Use owner/repository' });
+  }
+
+  const valid = await json('/api/repositories', {
+    method: 'POST',
+    body: JSON.stringify({ repository: 'acme-org/my_repo.js' })
+  });
+  assert.equal(valid.status, 201);
+  assert.deepEqual(await valid.json(), { repository: 'acme-org/my_repo.js' });
+});
+
+test('returns 409 on POST /api/token when managedToken is configured', async t => {
+  const { json } = await startServer(t, { managedToken: 'ghp_managed_secret' });
+  const res = await json('/api/token', {
+    method: 'POST',
+    body: JSON.stringify({ token: 'ghp_override_attempt' })
+  });
+  assert.equal(res.status, 409);
+  const body = await res.json();
+  assert.equal(body.error, 'Token is managed by the deployment');
+  assert.equal(JSON.stringify(body).includes('ghp_managed_secret'), false);
+});
+
+test('caches decrypted persisted token, logs decrypt failure once, and invalidates cache on POST /api/token', async t => {
+  const db = memoryDb();
+  db.setSetting('github_token', 'corrupted-ciphertext');
+
+  let decryptCalls = 0;
+  const warnings = [];
+  const origError = console.error;
+  console.error = (...args) => { warnings.push(args.join(' ')); };
+  t.after(() => { console.error = origError; });
+
+  const { health, json } = await startServer(t, {
+    db,
+    managedToken: '',
+    secrets: {
+      encrypt: v => `enc:${v}`,
+      decrypt: v => {
+        decryptCalls += 1;
+        if (!v.startsWith('enc:')) throw new Error('corrupt payload');
+        return v.slice(4);
+      }
+    }
+  });
+
+  // Multiple reads hit the cache and only log the decrypt error once
+  assert.equal((await health()).configured, false);
+  assert.equal((await health()).configured, false);
+  assert.equal(decryptCalls, 1);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /corrupt payload/);
+
+  // Saving a valid token invalidates the cache; subsequent reads decrypt once and cache
+  const save = await json('/api/token', { method: 'POST', body: JSON.stringify({ token: 'ghp_valid' }) });
+  assert.equal(save.status, 200);
+  assert.equal((await health()).configured, true);
+  assert.equal((await health()).configured, true);
+  assert.equal(decryptCalls, 2);
+});
+
+test('parsePort validates port range and falls back to 4177 on invalid input', () => {
+  assert.equal(parsePort(undefined), 4177);
+  assert.equal(parsePort(''), 4177);
+  assert.equal(parsePort('abc'), 4177);
+  assert.equal(parsePort('0'), 4177);
+  assert.equal(parsePort('-1'), 4177);
+  assert.equal(parsePort('65536'), 4177);
+  assert.equal(parsePort('8080.5'), 4177);
+  assert.equal(parsePort('Infinity'), 4177);
+  assert.equal(parsePort('1'), 1);
+  assert.equal(parsePort(' 8080 '), 8080);
+  assert.equal(parsePort('65535'), 65535);
 });
