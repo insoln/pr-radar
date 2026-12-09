@@ -90,8 +90,16 @@ spec:
           image: ghcr.io/insoln/pr-radar:v0.1.0
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
           ports:
             - name: http
               containerPort: 4177
@@ -109,6 +117,10 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /app/data
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            failureThreshold: 30
+            periodSeconds: 2
           readinessProbe:
             httpGet: { path: /health, port: http }
           livenessProbe:
