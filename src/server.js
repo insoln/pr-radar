@@ -2,13 +2,19 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
-import { classify } from './classify.js';
+import { classify, reviewStatus } from './classify.js';
 import { fetchPullRequests, searchRepositories, viewer } from './github.js';
 import { createPoller, parsePollConfig } from './poller.js';
 import { secretStore } from './secrets.js';
 import { managedToken as readManagedToken, resolveToken, tokenMutationError } from './token-policy.js';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
+function parseStaleHours(value, fallback = 24) {
+  const text = String(value ?? '').trim();
+  const num = text ? Number(text) : NaN;
+  return Number.isFinite(num) && num > 0 ? num : fallback;
+}
 
 export function createDashboard({
   env = process.env,
@@ -18,11 +24,13 @@ export function createDashboard({
   db = openDb(path.join(dataDir, 'dashboard.sqlite')),
   secrets = secretStore(dataDir),
   managedToken: rawManaged = env.GITHUB_TOKEN,
+  staleHours: rawStaleHours = env.STALE_PR_HOURS,
   github: ghOverrides,
   ...pollerOpts
 } = {}) {
   const github = { viewer, fetchPullRequests, searchRepositories, ...ghOverrides };
   const managedToken = readManagedToken(rawManaged);
+  const staleHours = parseStaleHours(rawStaleHours, 24);
   const clients = new Set();
 
   let lastUpdate = db.getSetting('last_update');
@@ -37,10 +45,25 @@ export function createDashboard({
   const dropClient = client => { if (clients.delete(client)) poller.onClientDisconnect(); };
   const isClosed = (res, req) => res.writableEnded || res.destroyed || res.closed || Boolean(req?.destroyed);
 
-  function snapshot() {
+  function snapshot({ refreshing = poller.isRefreshing() } = {}) {
     const grouped = Object.fromEntries(db.repos().map(repo => [repo, []]));
-    for (const pr of db.allPrs()) grouped[pr.repo]?.push({ ...pr, status: classify(pr, now(), 24, viewerLogin) });
-    return { configured: Boolean(token()), viewerLogin, repos: grouped, lastUpdate, lastError, rateLimit };
+    for (const pr of db.allPrs()) {
+      grouped[pr.repo]?.push({
+        ...pr,
+        status: classify(pr, now(), staleHours, viewerLogin),
+        review: reviewStatus(pr, viewerLogin)
+      });
+    }
+    return {
+      configured: Boolean(token()),
+      tokenManaged: Boolean(managedToken),
+      refreshing,
+      viewerLogin,
+      repos: grouped,
+      lastUpdate,
+      lastError,
+      rateLimit
+    };
   }
 
   function send(client, data, req) {
@@ -49,9 +72,9 @@ export function createDashboard({
     catch { client.destroy(); return false; }
   }
 
-  function broadcast() {
+  function broadcast(overrides) {
     if (!clients.size) return;
-    const data = `data: ${JSON.stringify(snapshot())}\n\n`;
+    const data = `data: ${JSON.stringify(snapshot(overrides))}\n\n`;
     for (const client of [...clients]) if (!send(client, data)) dropClient(client);
   }
 
@@ -81,7 +104,7 @@ export function createDashboard({
         db.setSetting('last_update', lastUpdate);
       }
     } catch (error) { lastError = error.message; }
-    finally { broadcast(); }
+    finally { broadcast({ refreshing: false }); }
     return true;
   }
 
