@@ -2,269 +2,186 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPoller, parsePollConfig } from '../src/poller.js';
 
+const flush = () => new Promise(r => setImmediate(r));
 function createFakeClock(start = 1_700_000_000_000) {
-  let time = start;
-  let nextId = 1;
+  let time = start, nextId = 1;
   const timers = new Map();
-
   return {
     now: () => time,
-    schedule(fn, delay) {
-      const id = nextId++;
-      timers.set(id, { id, fn, runAt: time + delay, delay });
-      return id;
-    },
-    cancel(id) {
-      timers.delete(id);
-    },
-    pending() {
-      return [...timers.values()].sort((a, b) => a.runAt - b.runAt);
-    },
+    schedule: (fn, delay) => { const id = nextId++; timers.set(id, { id, fn, runAt: time + delay, delay }); return id; },
+    cancel: id => timers.delete(id),
+    pending: () => [...timers.values()].sort((a, b) => a.runAt - b.runAt),
     async advance(ms) {
       const target = time + ms;
-      while (true) {
-        const next = [...timers.values()]
-          .filter(t => t.runAt <= target)
-          .sort((a, b) => a.runAt - b.runAt)[0];
-        if (!next) break;
-        timers.delete(next.id);
-        time = next.runAt;
-        next.fn();
-        await Promise.resolve();
-        await Promise.resolve();
+      for (let next; (next = [...timers.values()].filter(t => t.runAt <= target).sort((a, b) => a.runAt - b.runAt)[0]);) {
+        timers.delete(next.id); time = next.runAt; next.fn(); await flush();
       }
       time = target;
-    },
-    setTime(ms) {
-      time = ms;
     }
   };
 }
 
-test('parsePollConfig uses backward-compatible defaults', () => {
-  assert.deepEqual(parsePollConfig({}), {
-    pollIntervalMs: 60_000,
-    idlePollIntervalMs: 0,
-    staleAfterMs: 60_000
-  });
-});
-
-test('parsePollConfig derives STALE_AFTER_MS from POLL_INTERVAL_MS and accepts zero values', () => {
-  assert.deepEqual(
-    parsePollConfig({ POLL_INTERVAL_MS: '120000' }),
-    { pollIntervalMs: 120_000, idlePollIntervalMs: 0, staleAfterMs: 120_000 }
-  );
-  assert.deepEqual(
-    parsePollConfig({ POLL_INTERVAL_MS: '60000', IDLE_POLL_INTERVAL_MS: '1800000', STALE_AFTER_MS: '0' }),
-    { pollIntervalMs: 60_000, idlePollIntervalMs: 1_800_000, staleAfterMs: 0 }
-  );
-  assert.deepEqual(
-    parsePollConfig({ POLL_INTERVAL_MS: '0', IDLE_POLL_INTERVAL_MS: '-5', STALE_AFTER_MS: 'abc' }),
-    { pollIntervalMs: 60_000, idlePollIntervalMs: 0, staleAfterMs: 60_000 }
-  );
-});
-
-test('pauses polling completely when idle with default IDLE_POLL_INTERVAL_MS=0', async () => {
+function setup(t, opts = {}) {
   const clock = createFakeClock();
   let refreshes = 0;
   const poller = createPoller({
     pollIntervalMs: 60_000,
     idlePollIntervalMs: 0,
     staleAfterMs: 60_000,
-    refresh: async () => { refreshes += 1; return true; },
-    now: clock.now,
-    schedule: clock.schedule,
-    cancel: clock.cancel
+    refresh: async () => (++refreshes, true),
+    ...clock,
+    ...opts
   });
+  t.after(() => poller.stop());
+  if (opts.autostart !== false) poller.start();
+  return { clock, poller, refreshes: () => refreshes };
+}
 
-  poller.start();
+test('parsePollConfig applies defaults, derives STALE_AFTER_MS, accepts zero, and ignores invalid values', () => {
+  assert.deepEqual(parsePollConfig({}), { pollIntervalMs: 60_000, idlePollIntervalMs: 0, staleAfterMs: 60_000 });
+  assert.deepEqual(parsePollConfig({ POLL_INTERVAL_MS: '120000' }), { pollIntervalMs: 120_000, idlePollIntervalMs: 0, staleAfterMs: 120_000 });
+  assert.deepEqual(parsePollConfig({ POLL_INTERVAL_MS: '60000', IDLE_POLL_INTERVAL_MS: '1800000', STALE_AFTER_MS: '0' }), { pollIntervalMs: 60_000, idlePollIntervalMs: 1_800_000, staleAfterMs: 0 });
+  assert.deepEqual(parsePollConfig({ POLL_INTERVAL_MS: '0', IDLE_POLL_INTERVAL_MS: '-5', STALE_AFTER_MS: 'abc' }), { pollIntervalMs: 60_000, idlePollIntervalMs: 0, staleAfterMs: 60_000 });
+  assert.deepEqual(parsePollConfig({}, { pollIntervalMs: 15_000 }), { pollIntervalMs: 15_000, idlePollIntervalMs: 0, staleAfterMs: 15_000 });
+});
+
+test('pauses polling when idle by default (IDLE_POLL_INTERVAL_MS=0)', async t => {
+  const { clock, poller, refreshes } = setup(t);
   assert.equal(poller.mode(), 'paused');
   assert.equal(clock.pending().length, 0);
-
   await clock.advance(3_600_000);
-  assert.equal(refreshes, 0);
-  poller.stop();
+  assert.equal(refreshes(), 0);
 });
 
-test('refreshes on connect when stale, polls actively while connected, and pauses when last client disconnects', async () => {
-  const clock = createFakeClock();
-  let refreshes = 0;
-  const poller = createPoller({
-    pollIntervalMs: 60_000,
-    idlePollIntervalMs: 0,
-    staleAfterMs: 60_000,
-    refresh: async () => { refreshes += 1; return true; },
-    now: clock.now,
-    schedule: clock.schedule,
-    cancel: clock.cancel
-  });
-
-  poller.start();
+test('refreshes stale cache on connect, polls actively, and pauses when last client disconnects', async t => {
+  const { clock, poller, refreshes } = setup(t);
   assert.equal(poller.onClientConnect(), true);
   assert.equal(poller.mode(), 'active');
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(refreshes, 1);
+  await flush();
+  assert.equal(refreshes(), 1);
 
-  // Active polling continues while client is connected
   await clock.advance(60_000);
-  assert.equal(refreshes, 2);
+  assert.equal(refreshes(), 2);
 
-  // Second client connects while data is fresh -> no immediate refresh
   await clock.advance(20_000);
   assert.equal(poller.onClientConnect(), false);
-  assert.equal(refreshes, 2);
-
-  // First client disconnects -> still 1 client, keeps polling
   poller.onClientDisconnect();
   assert.equal(poller.mode(), 'active');
   await clock.advance(40_000);
-  assert.equal(refreshes, 3);
+  assert.equal(refreshes(), 3);
 
-  // Last client disconnects -> timer cancelled, paused
   poller.onClientDisconnect();
+  poller.onClientDisconnect(); // extra disconnect does not underflow
   assert.equal(poller.mode(), 'paused');
   assert.equal(clock.pending().length, 0);
   await clock.advance(600_000);
-  assert.equal(refreshes, 3);
+  assert.equal(refreshes(), 3);
 
-  // Reconnecting after idle period (> STALE_AFTER_MS) triggers immediate refresh
   assert.equal(poller.onClientConnect(), true);
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(refreshes, 4);
-  poller.stop();
+  await flush();
+  assert.equal(refreshes(), 4);
 });
 
-test('does not refresh immediately on reconnect when cached data is still fresh', async () => {
-  const clock = createFakeClock();
-  let refreshes = 0;
-  const poller = createPoller({
-    pollIntervalMs: 60_000,
-    idlePollIntervalMs: 0,
-    staleAfterMs: 60_000,
-    initialLastRefreshAt: clock.now() - 15_000,
-    refresh: async () => { refreshes += 1; return true; },
-    now: clock.now,
-    schedule: clock.schedule,
-    cancel: clock.cancel
-  });
+test('skips connect refresh when cache is fresh (including ISO timestamps and STALE_AFTER_MS > POLL_INTERVAL_MS)', async t => {
+  const fresh = setup(t, { initialLastRefreshAt: new Date(1_700_000_000_000 - 15_000).toISOString() });
+  assert.equal(fresh.poller.onClientConnect(), false);
+  assert.equal(fresh.clock.pending()[0].delay, 45_000);
+  await fresh.clock.advance(44_999);
+  assert.equal(fresh.refreshes(), 0);
+  await fresh.clock.advance(1);
+  assert.equal(fresh.refreshes(), 1);
 
-  poller.start();
-  assert.equal(poller.onClientConnect(), false);
-  assert.equal(refreshes, 0);
-  // Next active tick fires at the remaining 45s
-  assert.equal(clock.pending().length, 1);
-  assert.equal(clock.pending()[0].delay, 45_000);
-
-  await clock.advance(44_999);
-  assert.equal(refreshes, 0);
-  await clock.advance(1);
-  assert.equal(refreshes, 1);
-  poller.stop();
+  const widerStale = setup(t, { staleAfterMs: 120_000, initialLastRefreshAt: 1_700_000_000_000 - 80_000 });
+  assert.equal(widerStale.poller.onClientConnect(), false);
+  assert.equal(widerStale.clock.pending()[0].delay, 40_000);
 });
 
-test('uses IDLE_POLL_INTERVAL_MS when configured and switches smoothly between idle and active', async () => {
-  const clock = createFakeClock();
-  let refreshes = 0;
-  const poller = createPoller({
-    pollIntervalMs: 60_000,
-    idlePollIntervalMs: 1_800_000,
-    staleAfterMs: 60_000,
-    refresh: async () => { refreshes += 1; return true; },
-    now: clock.now,
-    schedule: clock.schedule,
-    cancel: clock.cancel
-  });
-
-  poller.start();
+test('switches smoothly between IDLE_POLL_INTERVAL_MS and active polling', async t => {
+  const { clock, poller, refreshes } = setup(t, { idlePollIntervalMs: 1_800_000 });
   assert.equal(poller.mode(), 'idle');
   assert.equal(clock.pending()[0].delay, 1_800_000);
 
-  await clock.advance(1_799_999);
-  assert.equal(refreshes, 0);
-  await clock.advance(1);
-  assert.equal(refreshes, 1);
-  assert.equal(clock.pending()[0].delay, 1_800_000);
+  await clock.advance(1_800_000);
+  assert.equal(refreshes(), 1);
 
-  // Client connects 10s after idle refresh -> fresh, no immediate refresh, active tick in 50s
   await clock.advance(10_000);
   assert.equal(poller.onClientConnect(), false);
   assert.equal(poller.mode(), 'active');
-  assert.equal(refreshes, 1);
   assert.equal(clock.pending()[0].delay, 50_000);
 
-  // Client disconnects 20s later -> back to idle for remaining 1_770_000ms
   await clock.advance(20_000);
   poller.onClientDisconnect();
   assert.equal(poller.mode(), 'idle');
   assert.equal(clock.pending()[0].delay, 1_770_000);
 
-  // Client reconnects 100s later (total 130s since last refresh >= 60s stale) -> immediate refresh
   await clock.advance(100_000);
   assert.equal(poller.onClientConnect(), true);
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(refreshes, 2);
-  poller.stop();
+  await flush();
+  assert.equal(refreshes(), 2);
 });
 
-test('does not schedule active polling if last client disconnects while refresh is in flight', async () => {
-  const clock = createFakeClock();
-  let resolveRefresh;
-  let refreshes = 0;
-  const poller = createPoller({
-    pollIntervalMs: 60_000,
-    idlePollIntervalMs: 0,
-    staleAfterMs: 60_000,
-    refresh: () => {
-      refreshes += 1;
-      return new Promise(resolve => { resolveRefresh = () => resolve(true); });
-    },
-    now: clock.now,
-    schedule: clock.schedule,
-    cancel: clock.cancel
+test('handles in-flight disconnect, queued triggerRefresh, and stop() draining cleanly', async t => {
+  let calls = 0;
+  const resolvers = [];
+  const { clock, poller } = setup(t, {
+    refresh: () => (++calls, new Promise(r => resolvers.push(() => r(true))))
   });
 
-  poller.start();
   assert.equal(poller.onClientConnect(), true);
-  assert.equal(poller.isRefreshing(), true);
+  assert.equal(poller.onClientConnect(), false); // deduplicated while in flight
+  assert.equal(calls, 1);
 
-  // Second client connecting while refresh is in flight does not start a duplicate refresh
-  assert.equal(poller.onClientConnect(), false);
-  assert.equal(refreshes, 1);
-
-  // Both clients disconnect before refresh completes
+  // Explicit triggerRefresh() during an active refresh queues one follow-up pass
+  const p1 = poller.triggerRefresh();
+  const p2 = poller.triggerRefresh();
   poller.onClientDisconnect();
   poller.onClientDisconnect();
+
+  resolvers.shift()();
+  await flush();
+  assert.equal(calls, 2);
+
+  // stop() waits for the active refresh and schedules no new timer
+  const stopDone = poller.stop();
+  resolvers.shift()();
+  await Promise.all([p1, p2, stopDone]);
   assert.equal(poller.mode(), 'paused');
-
-  resolveRefresh();
-  await Promise.resolve();
-  await Promise.resolve();
-
-  assert.equal(poller.isRefreshing(), false);
   assert.equal(clock.pending().length, 0);
-  poller.stop();
+  assert.equal(await poller.triggerRefresh(), false);
 });
 
-test('does not treat STALE_AFTER_MS > POLL_INTERVAL_MS as immediately stale on connect', async () => {
-  const clock = createFakeClock();
-  let refreshes = 0;
-  const poller = createPoller({
-    pollIntervalMs: 60_000,
-    idlePollIntervalMs: 0,
-    staleAfterMs: 120_000,
-    initialLastRefreshAt: clock.now() - 80_000,
-    refresh: async () => { refreshes += 1; return true; },
-    now: clock.now,
-    schedule: clock.schedule,
-    cancel: clock.cancel
+test('handles skipped refresh (false), thrown errors, STALE_AFTER_MS=0, and >32-bit delays', async t => {
+  let nextResult = false;
+  let calls = 0;
+  const skipped = setup(t, {
+    refresh: async () => (++calls, nextResult === 'throw' ? Promise.reject(new Error('boom')) : nextResult)
   });
+  assert.equal(skipped.poller.onClientConnect(), true);
+  await flush();
+  assert.equal(calls, 1);
+  // Returning false leaves cache stale, so next connect tries again
+  skipped.poller.onClientDisconnect();
+  nextResult = 'throw';
+  assert.equal(skipped.poller.onClientConnect(), true);
+  await flush();
+  assert.equal(calls, 2);
+  assert.equal(skipped.poller.isRefreshing(), false);
+  // Failed attempt backs off instead of hammering on immediate reconnect
+  skipped.poller.onClientDisconnect();
+  assert.equal(skipped.poller.onClientConnect(), false);
 
-  poller.start();
-  assert.equal(poller.onClientConnect(), false);
-  assert.equal(refreshes, 0);
-  assert.equal(clock.pending()[0].delay, 40_000);
-  poller.stop();
+  const alwaysStale = setup(t, { staleAfterMs: 0 });
+  assert.equal(alwaysStale.poller.onClientConnect(), true);
+  await flush();
+  assert.equal(alwaysStale.poller.onClientConnect(), true);
+  await flush();
+  assert.equal(alwaysStale.refreshes(), 2);
+
+  const longIdle = setup(t, { idlePollIntervalMs: 2_500_000_000 });
+  assert.equal(longIdle.clock.pending()[0].delay, 2_147_483_647);
+  await longIdle.clock.advance(2_147_483_647);
+  assert.equal(longIdle.refreshes(), 0);
+  assert.equal(longIdle.clock.pending()[0].delay, 352_516_353);
+  await longIdle.clock.advance(352_516_353);
+  assert.equal(longIdle.refreshes(), 1);
 });

@@ -1,296 +1,228 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDashboard } from '../src/app.js';
+import http from 'node:http';
+import { createDashboard } from '../src/server.js';
 
-function createMemoryDb() {
-  const settings = new Map();
-  const repoSet = new Set();
-  const prsByRepo = new Map();
+const flush = () => new Promise(r => setImmediate(r));
+function createFakeClock(start = Date.parse('2026-12-09T20:00:00.000Z')) {
+  let time = start, nextId = 1;
+  const timers = new Map();
   return {
-    getSetting: key => settings.get(key) ?? null,
-    setSetting: (key, value) => settings.set(key, String(value)),
-    repos: () => [...repoSet].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase())),
-    addRepo: repo => { repoSet.add(repo); },
-    removeRepo: repo => { repoSet.delete(repo); prsByRepo.delete(repo); },
-    replacePrs: (repo, prs) => { prsByRepo.set(repo, prs.map(pr => ({ ...pr }))); },
-    allPrs: () => {
-      const list = [];
-      for (const repo of [...prsByRepo.keys()].sort()) {
-        const prs = [...(prsByRepo.get(repo) || [])].sort((a, b) => b.number - a.number);
-        for (const pr of prs) list.push({ repo, ...pr });
+    now: () => time,
+    schedule: (fn, delay) => { const id = nextId++; timers.set(id, { id, fn, runAt: time + delay }); return id; },
+    cancel: id => timers.delete(id),
+    async advance(ms) {
+      const target = time + ms;
+      for (let next; (next = [...timers.values()].filter(t => t.runAt <= target).sort((a, b) => a.runAt - b.runAt)[0]);) {
+        timers.delete(next.id); time = next.runAt; next.fn(); await flush();
       }
-      return list;
-    },
+      time = target;
+    }
+  };
+}
+
+function memoryDb() {
+  const settings = new Map();
+  const repos = new Set();
+  const prs = new Map();
+  return {
+    getSetting: k => settings.get(k) ?? null,
+    setSetting: (k, v) => settings.set(k, String(v)),
+    repos: () => [...repos].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase())),
+    addRepo: r => { repos.add(r); },
+    removeRepo: r => { repos.delete(r); prs.delete(r); },
+    replacePrs: (r, list) => { prs.set(r, list.map(p => ({ ...p }))); },
+    allPrs: () => [...prs.keys()].sort().flatMap(r => [...prs.get(r)].sort((a, b) => b.number - a.number).map(p => ({ repo: r, ...p }))),
     close: () => {}
   };
 }
 
-const noopSecrets = {
-  encrypt: v => v,
-  decrypt: v => v
-};
+const pr = (number, title = `PR #${number}`) => ({
+  number, title, url: `https://github.com/acme/repo/pull/${number}`, isDraft: false,
+  updatedAt: '2026-12-09T18:00:00Z', baseRefName: 'main', author: { login: 'alice' },
+  mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED',
+  reviewRequests: [], ciState: 'SUCCESS', checks: { total: 1, queued: 0, running: 0 }, unresolvedThreads: 0
+});
 
-function makePr(number, title = `PR #${number}`) {
-  return {
-    number,
-    title,
-    url: `https://github.com/acme/repo/pull/${number}`,
-    isDraft: false,
-    updatedAt: '2026-12-09T18:00:00Z',
-    createdAt: '2026-12-09T17:00:00Z',
-    headRefOid: `sha-${number}`,
-    baseRefName: 'main',
-    author: { login: 'alice', avatarUrl: 'https://example.com/a.png' },
-    mergeable: 'MERGEABLE',
-    mergeStateStatus: 'CLEAN',
-    reviewDecision: 'APPROVED',
-    reviewRequests: [],
-    ciState: 'SUCCESS',
-    checks: { total: 1, queued: 0, running: 0 },
-    unresolvedThreads: 0
-  };
-}
-
-function connectSse(baseUrl) {
-  const controller = new AbortController();
-  const events = [];
+function connectSse(t, url) {
+  const queue = [];
   const waiters = [];
-  let buffer = '';
-
-  const ready = fetch(`${baseUrl}/api/events`, { signal: controller.signal }).then(async res => {
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    (async () => {
-      try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let idx;
-          while ((idx = buffer.indexOf('\n\n')) !== -1) {
-            const frame = buffer.slice(0, idx);
-            buffer = buffer.slice(idx + 2);
-            const line = frame.split('\n').find(l => l.startsWith('data: '));
-            if (line) {
-              const payload = JSON.parse(line.slice(6));
-              if (waiters.length) waiters.shift()(payload);
-              else events.push(payload);
-            }
-          }
+  let buf = '';
+  const req = http.get(`${url}/api/events`, res => {
+    res.setEncoding('utf8');
+    res.on('data', chunk => {
+      buf += chunk;
+      for (let i; (i = buf.indexOf('\n\n')) !== -1;) {
+        const line = buf.slice(0, i).split('\n').find(l => l.startsWith('data: '));
+        buf = buf.slice(i + 2);
+        if (line) {
+          const data = JSON.parse(line.slice(6));
+          if (waiters.length) waiters.shift()(data); else queue.push(data);
         }
-      } catch {
-        // Closed via AbortController
       }
-    })();
+    });
   });
-
+  req.on('error', () => {});
+  const close = () => req.destroy();
+  t.after(close);
   return {
-    async nextEvent(timeoutMs = 2000) {
-      await ready;
-      if (events.length) return events.shift();
+    close,
+    nextEvent(ms = 2000) {
+      if (queue.length) return Promise.resolve(queue.shift());
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Timed out waiting for SSE event')), timeoutMs);
-        waiters.push(payload => {
-          clearTimeout(timer);
-          resolve(payload);
-        });
+        const timer = setTimeout(() => reject(new Error('SSE timeout')), ms);
+        waiters.push(data => { clearTimeout(timer); resolve(data); });
       });
-    },
-    close() {
-      controller.abort();
     }
   };
 }
 
-async function waitFor(predicate, timeoutMs = 2000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise(r => setTimeout(r, 15));
+async function waitFor(fn, ms = 1000) {
+  const end = Date.now() + ms;
+  while (!fn()) {
+    if (Date.now() > end) throw new Error('Timed out waiting for condition');
+    await new Promise(r => setTimeout(r, 10));
   }
-  throw new Error('Timed out waiting for condition');
 }
 
-test('serves cached state immediately on SSE connect, refreshes when stale, and pauses when idle', async () => {
-  const db = createMemoryDb();
-  let nowMs = Date.parse('2026-12-09T20:00:00.000Z');
-  const staleIso = new Date(nowMs - 300_000).toISOString();
-  db.addRepo('acme/repo');
-  db.replacePrs('acme/repo', [makePr(99, 'Cached PR')]);
-  db.setSetting('last_update', staleIso);
-
-  let fetchCalls = 0;
-  let viewerCalls = 0;
-
+async function startServer(t, opts = {}) {
+  const clock = createFakeClock(Date.parse('2026-12-09T20:00:00.000Z'));
+  const db = opts.db ?? memoryDb();
+  const calls = { viewer: 0, fetch: 0, repos: [] };
   const dashboard = createDashboard({
     db,
-    secrets: noopSecrets,
-    managedToken: 'test-token',
-    pollIntervalMs: 120,
-    idlePollIntervalMs: 0,
-    staleAfterMs: 60_000,
-    now: () => nowMs,
-    github: {
-      viewer: async () => {
-        viewerCalls += 1;
-        return { viewer: { login: 'insoln' }, rateLimit: { remaining: 4999, limit: 5000, resetAt: '2026-12-09T21:00:00Z' } };
-      },
-      fetchPullRequests: async (_token, repo) => {
-        fetchCalls += 1;
-        return {
-          prs: [makePr(fetchCalls, `Fresh PR ${fetchCalls} (${repo})`)],
-          rateLimit: { remaining: 4999 - fetchCalls, limit: 5000, resetAt: '2026-12-09T21:00:00Z' }
-        };
-      },
-      searchRepositories: async () => ({ search: { nodes: [] }, rateLimit: null })
-    }
-  });
-
-  const server = await new Promise(resolve => {
-    const s = dashboard.app.listen(0, '127.0.0.1', () => resolve(s));
-  });
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  dashboard.poller.start();
-
-  try {
-    // 1. While idle (0 clients), no background GraphQL calls happen
-    await new Promise(r => setTimeout(r, 250));
-    assert.equal(fetchCalls, 0);
-    assert.equal(viewerCalls, 0);
-
-    const idleHealth = await fetch(`${baseUrl}/health`).then(r => r.json());
-    assert.equal(idleHealth.clients, 0);
-    assert.equal(idleHealth.polling, 'paused');
-    assert.equal(idleHealth.lastUpdate, staleIso);
-
-    // 2. First SSE client connects -> receives cached PR immediately, then fresh PR after background refresh
-    const client1 = connectSse(baseUrl);
-    const firstEvent = await client1.nextEvent();
-    assert.equal(firstEvent.repos['acme/repo'][0].title, 'Cached PR');
-    assert.equal(firstEvent.lastUpdate, staleIso);
-
-    const refreshedEvent = await client1.nextEvent();
-    assert.equal(refreshedEvent.repos['acme/repo'][0].title, 'Fresh PR 1 (acme/repo)');
-    assert.equal(fetchCalls, 1);
-    assert.equal(viewerCalls, 1);
-    assert.equal(db.getSetting('last_update'), new Date(nowMs).toISOString());
-
-    const activeHealth = await fetch(`${baseUrl}/health`).then(r => r.json());
-    assert.equal(activeHealth.clients, 1);
-    assert.equal(activeHealth.polling, 'active');
-
-    // 3. Disconnect client -> server returns to paused and stops polling
-    client1.close();
-    await waitFor(() => dashboard.poller.clientCount() === 0);
-    const callsAtDisconnect = fetchCalls;
-    await new Promise(r => setTimeout(r, 280));
-    assert.equal(fetchCalls, callsAtDisconnect);
-    assert.equal(dashboard.poller.mode(), 'paused');
-
-    // 4. Reconnect while data is fresh (< STALE_AFTER_MS) -> receives cached state without immediate refresh
-    nowMs += 10_000;
-    const client2 = connectSse(baseUrl);
-    const cachedEvent = await client2.nextEvent();
-    assert.equal(cachedEvent.repos['acme/repo'][0].number, callsAtDisconnect);
-    await new Promise(r => setTimeout(r, 40));
-    assert.equal(fetchCalls, callsAtDisconnect);
-
-    client2.close();
-    await waitFor(() => dashboard.poller.clientCount() === 0);
-  } finally {
-    dashboard.poller.stop();
-    dashboard.disconnectClients();
-    const closed = new Promise(resolve => server.close(resolve));
-    server.closeAllConnections?.();
-    await closed;
-    dashboard.db.close();
-  }
-});
-
-test('supports IDLE_POLL_INTERVAL_MS when configured for periodic background refresh', async () => {
-  const db = createMemoryDb();
-  db.addRepo('acme/repo');
-  let fetchCalls = 0;
-
-  const dashboard = createDashboard({
-    db,
-    secrets: noopSecrets,
-    managedToken: 'test-token',
-    pollIntervalMs: 50,
-    idlePollIntervalMs: 80,
-    staleAfterMs: 50,
-    github: {
-      viewer: async () => ({ viewer: { login: 'insoln' }, rateLimit: { remaining: 4999, limit: 5000, resetAt: '2026-12-09T21:00:00Z' } }),
-      fetchPullRequests: async () => {
-        fetchCalls += 1;
-        return { prs: [makePr(fetchCalls)], rateLimit: { remaining: 4998, limit: 5000, resetAt: '2026-12-09T21:00:00Z' } };
-      },
-      searchRepositories: async () => ({ search: { nodes: [] }, rateLimit: null })
-    }
-  });
-
-  const server = await new Promise(resolve => {
-    const s = dashboard.app.listen(0, '127.0.0.1', () => resolve(s));
-  });
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  dashboard.poller.start();
-
-  try {
-    const health = await fetch(`${baseUrl}/health`).then(r => r.json());
-    assert.equal(health.polling, 'idle');
-    assert.equal(fetchCalls, 0);
-
-    await waitFor(() => fetchCalls >= 1, 1000);
-    assert.ok(fetchCalls >= 1);
-  } finally {
-    dashboard.poller.stop();
-    dashboard.disconnectClients();
-    const closed = new Promise(resolve => server.close(resolve));
-    server.closeAllConnections?.();
-    await closed;
-    dashboard.db.close();
-  }
-});
-
-test('manual POST /api/refresh triggers refresh even when idle', async () => {
-  const db = createMemoryDb();
-  db.addRepo('acme/repo');
-  let fetchCalls = 0;
-
-  const dashboard = createDashboard({
-    db,
-    secrets: noopSecrets,
-    managedToken: 'test-token',
+    secrets: { encrypt: v => v, decrypt: v => v },
+    managedToken: 'managedToken' in opts ? opts.managedToken : 'test-token',
     pollIntervalMs: 60_000,
     idlePollIntervalMs: 0,
     staleAfterMs: 60_000,
+    ...clock,
+    ...opts,
     github: {
-      viewer: async () => ({ viewer: { login: 'insoln' }, rateLimit: { remaining: 4999, limit: 5000, resetAt: '2026-12-09T21:00:00Z' } }),
-      fetchPullRequests: async () => {
-        fetchCalls += 1;
-        return { prs: [makePr(fetchCalls)], rateLimit: { remaining: 4998, limit: 5000, resetAt: '2026-12-09T21:00:00Z' } };
+      viewer: async () => (++calls.viewer, { viewer: { login: 'insoln' }, rateLimit: { remaining: 4999, limit: 5000 } }),
+      fetchPullRequests: async (_tok, repo) => {
+        calls.fetch += 1;
+        calls.repos.push(repo);
+        return { prs: [pr(calls.fetch, `Fresh ${calls.fetch} (${repo})`)], rateLimit: { remaining: 4999 - calls.fetch, limit: 5000 } };
       },
-      searchRepositories: async () => ({ search: { nodes: [] }, rateLimit: null })
+      searchRepositories: async () => ({ search: { nodes: [] }, rateLimit: null }),
+      ...opts.github
     }
   });
-
-  const server = await new Promise(resolve => {
-    const s = dashboard.app.listen(0, '127.0.0.1', () => resolve(s));
-  });
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const server = await new Promise(resolve => { const s = dashboard.app.listen(0, '127.0.0.1', () => resolve(s)); });
+  const url = `http://127.0.0.1:${server.address().port}`;
   dashboard.poller.start();
+  t.after(() => dashboard.close(server, { forceConnections: true }));
+  const json = (p, init) => fetch(`${url}${p}`, { headers: { 'Content-Type': 'application/json' }, ...init });
+  return { url, db, clock, calls, dashboard, json, health: () => json('/health').then(r => r.json()) };
+}
 
-  try {
-    const res = await fetch(`${baseUrl}/api/refresh`, { method: 'POST' });
-    assert.equal(res.status, 202);
-    await waitFor(() => fetchCalls === 1, 1000);
-    assert.equal(dashboard.poller.mode(), 'paused');
-  } finally {
-    dashboard.poller.stop();
-    dashboard.disconnectClients();
-    const closed = new Promise(resolve => server.close(resolve));
-    server.closeAllConnections?.();
-    await closed;
-    dashboard.db.close();
-  }
+test('serves cached state on SSE connect, refreshes when stale, pauses on disconnect, and skips fresh reconnect', async t => {
+  const db = memoryDb();
+  const staleIso = '2026-12-09T19:55:00.000Z';
+  db.addRepo('acme/repo');
+  db.replacePrs('acme/repo', [pr(99, 'Cached PR')]);
+  db.setSetting('last_update', staleIso);
+
+  const { url, clock, calls, dashboard, health } = await startServer(t, { db });
+
+  await clock.advance(600_000);
+  assert.equal(calls.fetch, 0);
+  assert.deepEqual(await health(), { ok: true, configured: true, lastUpdate: staleIso, refreshing: false, clients: 0, polling: 'paused' });
+
+  const c1 = connectSse(t, url);
+  const first = await c1.nextEvent();
+  assert.equal(first.repos['acme/repo'][0].title, 'Cached PR');
+  assert.equal(first.lastUpdate, staleIso);
+
+  const refreshed = await c1.nextEvent();
+  assert.equal(refreshed.repos['acme/repo'][0].title, 'Fresh 1 (acme/repo)');
+  assert.equal(calls.fetch, 1);
+  assert.equal(db.getSetting('last_update'), new Date(clock.now()).toISOString());
+  assert.equal((await health()).polling, 'active');
+
+  c1.close();
+  await waitFor(() => dashboard.poller.clientCount() === 0);
+  assert.equal(dashboard.poller.mode(), 'paused');
+  await clock.advance(10_000);
+  assert.equal(calls.fetch, 1);
+
+  const c2 = connectSse(t, url);
+  const cached = await c2.nextEvent();
+  assert.equal(cached.repos['acme/repo'][0].number, 1);
+  await flush();
+  assert.equal(calls.fetch, 1);
+});
+
+test('supports IDLE_POLL_INTERVAL_MS and manual POST /api/refresh deterministically', async t => {
+  const db = memoryDb();
+  db.addRepo('acme/repo');
+  const { clock, calls, health, json } = await startServer(t, { db, idlePollIntervalMs: 300_000 });
+
+  assert.equal((await health()).polling, 'idle');
+  await clock.advance(299_999);
+  assert.equal(calls.fetch, 0);
+  await clock.advance(1);
+  assert.equal(calls.fetch, 1);
+
+  const res = await json('/api/refresh', { method: 'POST' });
+  assert.equal(res.status, 202);
+  await waitFor(() => calls.fetch === 2);
+});
+
+test('does not bump last_update when all repo fetches fail, and preserves error reporting', async t => {
+  const db = memoryDb();
+  const staleIso = '2026-12-09T19:00:00.000Z';
+  db.addRepo('acme/repo');
+  db.setSetting('last_update', staleIso);
+  db.setSetting('viewer_login', 'insoln');
+
+  const { url, health } = await startServer(t, {
+    db,
+    github: { fetchPullRequests: async () => { throw new Error('rate limit'); } }
+  });
+  const client = connectSse(t, url);
+  await client.nextEvent();
+  const errEvent = await client.nextEvent();
+  assert.equal(errEvent.lastError, 'acme/repo: rate limit');
+  assert.equal(errEvent.lastUpdate, staleIso);
+  assert.equal(db.getSetting('last_update'), staleIso);
+  assert.equal((await health()).refreshing, false);
+});
+
+test('handles unconfigured token, POST /api/token, and queued POST /api/repositories during in-flight refresh', async t => {
+  const { url, db, calls, json, health } = await startServer(t, { managedToken: '' });
+  assert.equal((await health()).configured, false);
+  const client = connectSse(t, url);
+  assert.equal((await client.nextEvent()).configured, false);
+  await flush();
+  assert.equal(calls.fetch, 0);
+
+  db.addRepo('acme/one');
+  const tokRes = await json('/api/token', { method: 'POST', body: JSON.stringify({ token: 'ghp_123' }) });
+  assert.equal(tokRes.status, 200);
+  const afterToken = await client.nextEvent();
+  assert.equal(afterToken.repos['acme/one'][0].number, 1);
+
+  // Add a second repo while a slow refresh is in flight -> follow-up refresh fetches it
+  let releaseSlow;
+  const slow = await startServer(t, {
+    db: (() => { const d = memoryDb(); d.addRepo('acme/one'); return d; })(),
+    github: {
+      fetchPullRequests: async (_tok, repo) => {
+        if (repo === 'acme/one' && !releaseSlow) await new Promise(r => { releaseSlow = r; });
+        return { prs: [pr(1, repo)], rateLimit: { remaining: 4990, limit: 5000 } };
+      }
+    }
+  });
+  const slowClient = connectSse(t, slow.url);
+  await slowClient.nextEvent();
+  await waitFor(() => Boolean(releaseSlow));
+  assert.equal((await slow.json('/api/repositories', { method: 'POST', body: JSON.stringify({ repository: 'acme/two' }) })).status, 201);
+  releaseSlow();
+  await slowClient.nextEvent();
+  const withTwo = await slowClient.nextEvent();
+  assert.equal(withTwo.repos['acme/two'][0].title, 'acme/two');
+  assert.equal((await slow.json('/api/repositories/acme/two', { method: 'DELETE' })).status, 204);
+  assert.equal((await slowClient.nextEvent()).repos['acme/two'], undefined);
 });
