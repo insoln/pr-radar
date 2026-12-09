@@ -46,11 +46,15 @@ Environment variables:
 |---|---:|---|
 | `PORT` | `4177` | HTTP port |
 | `DATA_DIR` | `./data` | SQLite and encryption key directory |
-| `POLL_INTERVAL_MS` | `60000` | GitHub polling interval |
+| `POLL_INTERVAL_MS` | `60000` | GitHub polling interval while at least one SSE client is connected |
+| `IDLE_POLL_INTERVAL_MS` | `0` | Background polling interval with no connected SSE clients (`0` pauses polling while idle) |
+| `STALE_AFTER_MS` | `POLL_INTERVAL_MS` | Cache age threshold that triggers a background refresh on SSE connect (`0` always refreshes) |
 | `DASHBOARD_SECRET` | generated | Stable key material for encrypted local credentials |
 | `GITHUB_TOKEN` | — | Deployment-managed GitHub PAT; disables token changes through the UI |
 
-Health endpoint: `GET /health`. Live browser updates use server-sent events at `GET /api/events`.
+Polling is idle-aware to conserve GitHub GraphQL quota: when no browser client is connected to `GET /api/events`, polling pauses by default (or backs off to `IDLE_POLL_INTERVAL_MS` if set). Opening the dashboard serves the cached SQLite snapshot immediately and triggers a background refresh if the cache is older than `STALE_AFTER_MS`. Manual refreshes (`POST /api/refresh`), token updates, and repository additions always refresh immediately.
+
+Health endpoint: `GET /health` (reports `ok`, `configured`, `lastUpdate`, `refreshing`, `clients`, and `polling`). Live browser updates use server-sent events at `GET /api/events`.
 
 ## Kubernetes
 
