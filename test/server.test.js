@@ -50,15 +50,19 @@ const pr = (number, title = `PR #${number}`) => ({
 function connectSse(t, url) {
   const queue = [];
   const waiters = [];
-  let buf = '';
+  let buf = '', headers = null, pings = 0, events = 0;
   const req = http.get(`${url}/api/events`, res => {
+    headers = res.headers;
     res.setEncoding('utf8');
     res.on('data', chunk => {
       buf += chunk;
       for (let i; (i = buf.indexOf('\n\n')) !== -1;) {
-        const line = buf.slice(0, i).split('\n').find(l => l.startsWith('data: '));
+        const frame = buf.slice(0, i);
         buf = buf.slice(i + 2);
+        if (frame === ': ping') { pings += 1; continue; }
+        const line = frame.split('\n').find(l => l.startsWith('data: '));
         if (line) {
+          events += 1;
           const data = JSON.parse(line.slice(6));
           if (waiters.length) waiters.shift()(data); else queue.push(data);
         }
@@ -70,6 +74,9 @@ function connectSse(t, url) {
   t.after(close);
   return {
     close,
+    headers: () => headers,
+    pings: () => pings,
+    events: () => events,
     nextEvent(ms = 2000) {
       if (queue.length) return Promise.resolve(queue.shift());
       return new Promise((resolve, reject) => {
@@ -117,7 +124,7 @@ async function startServer(t, opts = {}) {
   dashboard.poller.start();
   t.after(() => dashboard.close(server, { forceConnections: true }));
   const json = (p, init) => fetch(`${url}${p}`, { headers: { 'Content-Type': 'application/json' }, ...init });
-  return { url, db, clock, calls, dashboard, json, health: () => json('/health').then(r => r.json()) };
+  return { url, server, db, clock, calls, dashboard, json, health: () => json('/health').then(r => r.json()) };
 }
 
 test('serves cached state on SSE connect, refreshes when stale, pauses on disconnect, and skips fresh reconnect', async t => {
@@ -228,6 +235,148 @@ test('handles unconfigured token, POST /api/token, and queued POST /api/reposito
   assert.equal(withTwo.repos['acme/two'][0].title, 'acme/two');
   assert.equal((await slow.json('/api/repositories/acme/two', { method: 'DELETE' })).status, 204);
   assert.equal((await slowClient.nextEvent()).repos['acme/two'], undefined);
+});
+
+test('fetches repositories with bounded concurrency and skips repos deleted mid-refresh', async t => {
+  const db = memoryDb();
+  for (const name of ['acme/a', 'acme/b', 'acme/c', 'acme/d', 'acme/e']) db.addRepo(name);
+  let inFlight = 0, maxInFlight = 0, releasing = false;
+  const fetched = [], gates = new Map();
+  const { json, dashboard } = await startServer(t, {
+    db, concurrency: 2,
+    github: {
+      fetchPullRequests: async (_tok, repo) => {
+        fetched.push(repo);
+        maxInFlight = Math.max(maxInFlight, ++inFlight);
+        if (!releasing) await new Promise(r => gates.set(repo, r));
+        inFlight -= 1;
+        return { prs: [pr(1, repo)], rateLimit: { remaining: 4990, limit: 5000 } };
+      }
+    }
+  });
+  const refreshPromise = dashboard.poller.triggerRefresh();
+  await waitFor(() => gates.size === 2);
+  assert.equal(maxInFlight, 2);
+  assert.equal((await json('/api/repositories/acme/e', { method: 'DELETE' })).status, 204);
+  releasing = true;
+  for (const resolve of gates.values()) resolve();
+  await refreshPromise;
+  assert.deepEqual([maxInFlight, fetched.sort()], [2, ['acme/a', 'acme/b', 'acme/c', 'acme/d']]);
+});
+
+test('tracks per-repo errors without resurrecting errors for repos deleted mid-refresh', async t => {
+  const db = memoryDb();
+  for (const name of ['acme/bad-1', 'acme/bad-2', 'acme/deleted', 'acme/good']) db.addRepo(name);
+  let deletedFailed = false, releaseGood;
+  const { url, json } = await startServer(t, {
+    db,
+    github: {
+      fetchPullRequests: async (_tok, repo) => {
+        if (repo === 'acme/bad-1') throw new Error('403 forbidden');
+        if (repo === 'acme/bad-2') throw new Error('502 gateway');
+        if (repo === 'acme/deleted') { deletedFailed = true; throw new Error('404 gone'); }
+        await new Promise(r => { releaseGood = r; });
+        return { prs: [pr(7, 'Healthy')], rateLimit: { remaining: 4995, limit: 5000 } };
+      }
+    }
+  });
+  const client = connectSse(t, url);
+  await client.nextEvent();
+  await waitFor(() => deletedFailed && Boolean(releaseGood));
+  assert.equal((await json('/api/repositories/acme/deleted', { method: 'DELETE' })).status, 204);
+  await client.nextEvent();
+  releaseGood();
+
+  const state = await client.nextEvent();
+  assert.deepEqual(state.repoErrors, { 'acme/bad-1': '403 forbidden', 'acme/bad-2': '502 gateway' });
+  assert.equal(state.lastError, 'acme/bad-1: 403 forbidden; acme/bad-2: 502 gateway');
+  assert.equal(state.repos['acme/good'][0].title, 'Healthy');
+
+  assert.equal((await json('/api/repositories/acme/bad-1', { method: 'DELETE' })).status, 204);
+  const afterDelete = await client.nextEvent();
+  assert.deepEqual(afterDelete.repoErrors, { 'acme/bad-2': '502 gateway' });
+  assert.equal(afterDelete.lastError, 'acme/bad-2: 502 gateway');
+});
+
+test('backs off polling until resetAt and rolls over cleanly to newer resetAt window', async t => {
+  const db = memoryDb();
+  db.addRepo('acme/repo');
+  const startMs = Date.parse('2026-12-09T20:00:00.000Z');
+  const reset1 = new Date(startMs + 300_000).toISOString();
+  const reset2 = new Date(startMs + 3_900_000).toISOString();
+  let calls = 0;
+  const { url, clock } = await startServer(t, {
+    db,
+    github: {
+      fetchPullRequests: async () => ({
+        prs: [pr(++calls)],
+        rateLimit: calls === 1 ? { remaining: 0, limit: 5000, resetAt: reset1 } : { remaining: 5000, limit: 5000, resetAt: reset2 }
+      })
+    }
+  });
+  const client = connectSse(t, url);
+  await client.nextEvent();
+  assert.equal((await client.nextEvent()).rateLimit.remaining, 0);
+  await clock.advance(299_999);
+  assert.equal(calls, 1);
+  await clock.advance(1);
+  const rolledOver = await client.nextEvent();
+  assert.equal(calls, 2);
+  assert.deepEqual(rolledOver.rateLimit, { remaining: 5000, limit: 5000, resetAt: reset2 });
+});
+
+test('SSE sends X-Accel-Buffering, heartbeats, enforces maxClients cap with 503, and deduplicates broadcasts', async t => {
+  const db = memoryDb();
+  db.addRepo('acme/repo');
+  db.setSetting('viewer_login', 'insoln');
+  let prTitle = 'Unchanged';
+  const { url, dashboard } = await startServer(t, {
+    db, maxClients: 2, sseHeartbeatMs: 30,
+    github: { fetchPullRequests: async () => ({ prs: [pr(1, prTitle)], rateLimit: { remaining: 4999, limit: 5000 } }) }
+  });
+  const c1 = connectSse(t, url);
+  await c1.nextEvent();
+  await c1.nextEvent();
+  assert.equal(c1.headers()['x-accel-buffering'], 'no');
+  await waitFor(() => c1.pings() > 0, 500);
+
+  const c2 = connectSse(t, url);
+  await c2.nextEvent();
+  const capped = await fetch(`${url}/api/events`);
+  assert.equal(capped.status, 503);
+  assert.deepEqual(await capped.json(), { error: 'Too many active event streams' });
+
+  const countBefore = c1.events();
+  await dashboard.poller.triggerRefresh();
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(c1.events(), countBefore);
+  prTitle = 'Changed';
+  await dashboard.poller.triggerRefresh();
+  await waitFor(() => c1.events() === countBefore + 1);
+});
+
+test('/health returns 503 when database ping fails and /api/events returns 503 while closing', async t => {
+  const db = { ...memoryDb(), ping: () => { throw new Error('disk I/O error'); } };
+  const { url, server, dashboard, json } = await startServer(t, { db });
+  const res = await json('/health');
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { ok: false, error: 'Database unavailable' });
+  t.after(() => new Promise(r => server.close(r)));
+  await dashboard.close();
+  assert.equal((await fetch(`${url}/api/events`)).status, 503);
+});
+
+test('close() enforces bounded shutdownTimeoutMs on lingering connections', async t => {
+  const { url, server, dashboard } = await startServer(t);
+  dashboard.app.get('/hang', (_req, res) => { res.writeHead(200); res.write('open'); });
+  let connected = false;
+  const req = http.get(`${url}/hang`, res => { res.on('data', () => { connected = true; }); res.on('error', () => {}); });
+  req.on('error', () => {});
+  t.after(() => req.destroy());
+  await waitFor(() => connected);
+  const startedAt = Date.now();
+  await dashboard.close(server, { shutdownTimeoutMs: 40 });
+  assert.ok(Date.now() - startedAt < 1000);
 });
 
 const rawReq = (url, { method = 'POST', path: p = '/api/refresh', headers = {}, body = '' } = {}) => new Promise((resolve, reject) => {

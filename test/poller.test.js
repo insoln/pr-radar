@@ -185,3 +185,33 @@ test('handles skipped refresh (false), thrown errors, STALE_AFTER_MS=0, and >32-
   await longIdle.clock.advance(352_516_353);
   assert.equal(longIdle.refreshes(), 1);
 });
+
+test('respects { ok, retryAfterMs } rate-limit backoff and clears it once passed or on manual refresh success', async t => {
+  let calls = 0, nextReturn = { ok: true, retryAfterMs: 300_000 };
+  const { clock, poller } = setup(t, { refresh: async () => (++calls, nextReturn) });
+
+  assert.equal(poller.onClientConnect(), true);
+  await flush();
+  assert.deepEqual([calls, clock.pending()[0].delay], [1, 300_000]);
+
+  await clock.advance(120_000);
+  assert.equal(calls, 1);
+  poller.onClientDisconnect();
+  assert.equal(poller.onClientConnect(), false);
+  assert.equal(clock.pending()[0].delay, 180_000);
+
+  nextReturn = true;
+  await clock.advance(179_999);
+  assert.equal(calls, 1);
+  await clock.advance(1);
+  assert.deepEqual([calls, clock.pending()[0].delay], [2, 60_000]);
+
+  nextReturn = { ok: true, retryAfterMs: 240_000 };
+  await clock.advance(60_000);
+  assert.deepEqual([calls, clock.pending()[0].delay], [3, 240_000]);
+
+  nextReturn = { ok: true };
+  await clock.advance(10_000);
+  assert.equal(await poller.triggerRefresh(), true);
+  assert.deepEqual([calls, clock.pending()[0].delay], [4, 60_000]);
+});
