@@ -36,6 +36,7 @@ export function createPoller({
   let rerunQueued = false;
   let clients = 0;
   let lastAttemptAt = toMs(initialLastRefreshAt);
+  let retryAfterUntil = null;
   let timer = null;
   let refreshPromise = null;
 
@@ -44,13 +45,30 @@ export function createPoller({
   const mode = () => (!started ? 'paused' : clients > 0 ? 'active' : idlePollIntervalMs > 0 ? 'idle' : 'paused');
   const kick = () => { runRefresh().catch(() => {}); };
 
+  function backoffRemaining() {
+    if (retryAfterUntil === null) return 0;
+    const remaining = retryAfterUntil - now();
+    if (remaining <= 0) {
+      retryAfterUntil = null;
+      return 0;
+    }
+    return remaining;
+  }
+
   function nextDelay() {
     const interval = clients > 0 ? pollIntervalMs : idlePollIntervalMs;
     if (interval <= 0) return null;
-    if (lastAttemptAt === null) return interval;
-    const elapsed = Math.max(0, now() - lastAttemptAt);
-    if (elapsed < interval) return interval - elapsed;
-    return clients > 0 && elapsed < staleAfterMs ? Math.min(interval, staleAfterMs - elapsed) : interval;
+    const backoff = backoffRemaining();
+    let delay;
+    if (lastAttemptAt === null) {
+      delay = interval;
+    } else {
+      const elapsed = Math.max(0, now() - lastAttemptAt);
+      if (elapsed < interval) delay = interval - elapsed;
+      else if (clients > 0 && elapsed < staleAfterMs) delay = Math.min(interval, staleAfterMs - elapsed);
+      else delay = backoff > 0 ? backoff : interval;
+    }
+    return Math.max(delay, backoff);
   }
 
   function scheduleDelay(delay) {
@@ -68,9 +86,27 @@ export function createPoller({
     clearTimer();
     return (refreshPromise = (async () => {
       let ok = true;
-      try { return (ok = (await refresh()) !== false); }
-      finally {
-        if (ok) lastAttemptAt = now();
+      let threw = false;
+      let retryAfterMs = null;
+      try {
+        const result = await refresh();
+        if (result && typeof result === 'object') {
+          ok = result.ok !== false;
+          if (typeof result.retryAfterMs === 'number' && Number.isFinite(result.retryAfterMs) && result.retryAfterMs > 0) {
+            retryAfterMs = result.retryAfterMs;
+          }
+        } else {
+          ok = result !== false;
+        }
+        return ok;
+      } catch (error) {
+        threw = true;
+        throw error;
+      } finally {
+        const current = now();
+        if (ok) lastAttemptAt = current;
+        if (retryAfterMs !== null) retryAfterUntil = current + retryAfterMs;
+        else if (ok && !threw) retryAfterUntil = null;
         refreshPromise = null;
         if (rerunQueued && !stopped) { rerunQueued = false; kick(); }
         else scheduleNext();
@@ -83,7 +119,7 @@ export function createPoller({
       if (started) return;
       started = true;
       stopped = false;
-      if (clients > 0 && isStale()) kick(); else scheduleNext();
+      if (clients > 0 && isStale() && backoffRemaining() === 0) kick(); else scheduleNext();
     },
     async stop() {
       started = false;
@@ -95,7 +131,7 @@ export function createPoller({
     onClientConnect() {
       const wasIdle = clients++ === 0;
       if (!started) return false;
-      if (isStale()) return refreshPromise ? false : (kick(), true);
+      if (isStale() && backoffRemaining() === 0) return refreshPromise ? false : (kick(), true);
       if (wasIdle) scheduleNext();
       return false;
     },

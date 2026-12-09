@@ -10,6 +10,17 @@ import { managedToken as readManagedToken, resolveToken, tokenMutationError } fr
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
+async function runWithConcurrency(items, limit, worker) {
+  let index = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      const item = items[index++];
+      await worker(item);
+    }
+  });
+  await Promise.all(workers);
+}
+
 export function createDashboard({
   env = process.env,
   dataDir = env.DATA_DIR || path.join(root, 'data'),
@@ -19,28 +30,74 @@ export function createDashboard({
   secrets = secretStore(dataDir),
   managedToken: rawManaged = env.GITHUB_TOKEN,
   github: ghOverrides,
+  concurrency = 4,
+  maxClients = 50,
+  sseHeartbeatMs = 25_000,
   ...pollerOpts
 } = {}) {
   const github = { viewer, fetchPullRequests, searchRepositories, ...ghOverrides };
   const managedToken = readManagedToken(rawManaged);
+  const fetchConcurrency = Number.isFinite(concurrency) && concurrency >= 1 ? Math.floor(concurrency) : 4;
+  const maxSseClients = Number.isFinite(maxClients) && maxClients >= 1 ? Math.floor(maxClients) : 50;
+  const heartbeatMs = Number.isFinite(sseHeartbeatMs) && sseHeartbeatMs > 0 ? sseHeartbeatMs : 0;
   const clients = new Set();
 
   let lastUpdate = db.getSetting('last_update');
+  let topLevelError = null;
+  let repoErrors = {};
   let lastError = null;
   let rateLimit = null;
   let viewerLogin = db.getSetting('viewer_login');
   let managedTokenValidated = false;
+  let lastBroadcastPayload = null;
+  let heartbeatTimer = null;
   let closing = null;
 
   const persistedToken = () => { try { return secrets.decrypt(db.getSetting('github_token')); } catch { return null; } };
   const token = () => resolveToken(managedToken, persistedToken());
-  const dropClient = client => { if (clients.delete(client)) poller.onClientDisconnect(); };
   const isClosed = (res, req) => res.writableEnded || res.destroyed || res.closed || Boolean(req?.destroyed);
+
+  function summarizeErrors() {
+    const entries = Object.entries(repoErrors);
+    if (entries.length) return entries.map(([r, m]) => `${r}: ${m}`).join('; ');
+    return topLevelError;
+  }
+
+  function isRepoWatched(repo) {
+    if (typeof db.hasRepo === 'function') return db.hasRepo(repo);
+    const target = repo.toLowerCase();
+    return db.repos().some(r => r.toLowerCase() === target);
+  }
+
+  function stopHeartbeat() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
+  function startHeartbeat() {
+    if (heartbeatTimer || !heartbeatMs) return;
+    heartbeatTimer = setInterval(() => {
+      for (const client of [...clients]) if (!send(client, ': ping\n\n')) dropClient(client);
+    }, heartbeatMs);
+    heartbeatTimer.unref?.();
+  }
+
+  const dropClient = client => {
+    if (clients.delete(client)) {
+      if (!clients.size) {
+        stopHeartbeat();
+        lastBroadcastPayload = null;
+      }
+      poller.onClientDisconnect();
+    }
+  };
 
   function snapshot() {
     const grouped = Object.fromEntries(db.repos().map(repo => [repo, []]));
     for (const pr of db.allPrs()) grouped[pr.repo]?.push({ ...pr, status: classify(pr, now(), 24, viewerLogin) });
-    return { configured: Boolean(token()), viewerLogin, repos: grouped, lastUpdate, lastError, rateLimit };
+    return { configured: Boolean(token()), viewerLogin, repos: grouped, lastUpdate, lastError, repoErrors: { ...repoErrors }, rateLimit };
   }
 
   function send(client, data, req) {
@@ -50,38 +107,70 @@ export function createDashboard({
   }
 
   function broadcast() {
-    if (!clients.size) return;
-    const data = `data: ${JSON.stringify(snapshot())}\n\n`;
+    if (!clients.size) { lastBroadcastPayload = null; return; }
+    const payload = JSON.stringify(snapshot());
+    if (payload === lastBroadcastPayload) return;
+    lastBroadcastPayload = payload;
+    const data = `data: ${payload}\n\n`;
     for (const client of [...clients]) if (!send(client, data)) dropClient(client);
   }
 
   async function refresh() {
     if (!token()) return false;
+    topLevelError = null;
+    repoErrors = {};
     lastError = null;
+    let passRateLimit = null;
+    const recordRateLimit = next => {
+      if (!next) return;
+      if (!passRateLimit || (typeof next.remaining === 'number' && typeof passRateLimit.remaining === 'number' ? next.remaining <= passRateLimit.remaining : true)) {
+        passRateLimit = next;
+      }
+      rateLimit = passRateLimit;
+    };
     try {
       if (!viewerLogin || (managedToken && !managedTokenValidated)) {
         const identity = await github.viewer(token());
         viewerLogin = identity.viewer.login;
         managedTokenValidated = Boolean(managedToken);
         db.setSetting('viewer_login', viewerLogin);
-        rateLimit = identity.rateLimit;
+        recordRateLimit(identity.rateLimit);
       }
       const repos = db.repos();
+      const errorsByRepo = new Map();
       let succeeded = 0;
-      for (const repo of repos) {
+      await runWithConcurrency(repos, fetchConcurrency, async repo => {
+        if (!isRepoWatched(repo)) return;
         try {
           const result = await github.fetchPullRequests(token(), repo);
+          recordRateLimit(result.rateLimit);
+          if (!isRepoWatched(repo)) return;
           db.replacePrs(repo, result.prs);
-          rateLimit = result.rateLimit;
           succeeded += 1;
-        } catch (error) { lastError = `${repo}: ${error.message}`; }
-      }
+        } catch (error) {
+          if (isRepoWatched(repo)) errorsByRepo.set(repo, error.message);
+        }
+      });
+      repoErrors = Object.fromEntries(repos.filter(r => errorsByRepo.has(r)).map(r => [r, errorsByRepo.get(r)]));
+      lastError = summarizeErrors();
       if (!repos.length || succeeded > 0) {
         lastUpdate = new Date(now()).toISOString();
         db.setSetting('last_update', lastUpdate);
       }
-    } catch (error) { lastError = error.message; }
-    finally { broadcast(); }
+    } catch (error) {
+      topLevelError = error.message;
+      repoErrors = {};
+      lastError = summarizeErrors();
+    } finally {
+      broadcast();
+    }
+    if (rateLimit?.remaining === 0 && rateLimit?.resetAt) {
+      const resetMs = typeof rateLimit.resetAt === 'number' ? rateLimit.resetAt : Date.parse(String(rateLimit.resetAt));
+      if (Number.isFinite(resetMs)) {
+        const retryAfterMs = resetMs - now();
+        if (retryAfterMs > 0) return { ok: true, retryAfterMs };
+      }
+    }
     return true;
   }
 
@@ -90,15 +179,33 @@ export function createDashboard({
   app.use(express.json({ limit: '32kb' }));
   app.use(express.static(publicDir));
 
-  app.get('/health', (_req, res) => res.json({
-    ok: true, configured: Boolean(token()), lastUpdate, refreshing: poller.isRefreshing(), clients: clients.size, polling: poller.mode()
-  }));
+  app.get('/health', (_req, res) => {
+    try {
+      db.ping?.();
+    } catch {
+      return res.status(503).json({ ok: false, error: 'Database unavailable' });
+    }
+    res.json({
+      ok: true, configured: Boolean(token()), lastUpdate, refreshing: poller.isRefreshing(), clients: clients.size, polling: poller.mode()
+    });
+  });
   app.get('/api/state', (_req, res) => res.json(snapshot()));
   app.get('/api/events', (req, res) => {
-    res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+    if (clients.size >= maxSseClients) {
+      return res.status(503).json({ error: 'Too many active event streams' });
+    }
+    res.set({
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    });
     res.flushHeaders();
-    if (!send(res, `data: ${JSON.stringify(snapshot())}\n\n`, req)) return;
+    const payload = JSON.stringify(snapshot());
+    if (!send(res, `data: ${payload}\n\n`, req)) return;
+    if (!clients.size) lastBroadcastPayload = payload;
     clients.add(res);
+    startHeartbeat();
     const onEnd = () => dropClient(res);
     res.once('close', onEnd);
     res.once('error', onEnd);
@@ -115,6 +222,8 @@ export function createDashboard({
       db.setSetting('github_token', secrets.encrypt(pat));
       db.setSetting('viewer_login', viewerLogin);
       rateLimit = identity.rateLimit;
+      topLevelError = null;
+      repoErrors = {};
       lastError = null;
       res.json({ login: viewerLogin });
       void poller.triggerRefresh();
@@ -133,20 +242,40 @@ export function createDashboard({
     if (token()) void poller.triggerRefresh(); else broadcast();
   });
   app.delete('/api/repositories/:owner/:name', (req, res) => {
-    db.removeRepo(`${req.params.owner}/${req.params.name}`);
+    const target = `${req.params.owner}/${req.params.name}`;
+    db.removeRepo(target);
+    const targetLower = target.toLowerCase();
+    for (const key of Object.keys(repoErrors)) {
+      if (key.toLowerCase() === targetLower) delete repoErrors[key];
+    }
+    lastError = summarizeErrors();
     broadcast();
     res.status(204).end();
   });
   app.post('/api/refresh', (_req, res) => { void poller.triggerRefresh(); res.status(202).json({ refreshing: true }); });
 
-  function close(server, { forceConnections = false } = {}) {
+  function close(server, { forceConnections = false, shutdownTimeoutMs = 5000 } = {}) {
     return (closing ??= (async () => {
+      stopHeartbeat();
       const stopDone = poller.stop();
       for (const client of [...clients]) { dropClient(client); client.end(); }
       if (server) {
+        let shutdownTimer = null;
         const closed = new Promise(resolve => server.close(resolve));
-        if (forceConnections) server.closeAllConnections?.(); else server.closeIdleConnections?.();
-        await closed;
+        if (forceConnections) {
+          server.closeAllConnections?.();
+        } else {
+          server.closeIdleConnections?.();
+          if (Number.isFinite(shutdownTimeoutMs) && shutdownTimeoutMs > 0) {
+            shutdownTimer = setTimeout(() => { server.closeAllConnections?.(); }, shutdownTimeoutMs);
+            shutdownTimer.unref?.();
+          }
+        }
+        try {
+          await closed;
+        } finally {
+          if (shutdownTimer) clearTimeout(shutdownTimer);
+        }
       }
       await stopDone;
       db.close();
