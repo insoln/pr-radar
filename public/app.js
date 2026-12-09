@@ -1,712 +1,314 @@
-const $ = selector => document.querySelector(selector);
+const $ = sel => document.querySelector(sel);
+const $$ = sel => document.querySelectorAll(sel);
+const on = (target, ev, fn) => (typeof target === 'string' ? $(target) : target).addEventListener(ev, fn);
 
 const COLLAPSED_KEY = 'pr-radar.collapsedRepos';
-const HIDDEN_PAUSE_MS = 2 * 60 * 1000;
-const RELATIVE_TICK_MS = 30_000;
+const HIDDEN_PAUSE_MS = 120_000, RELATIVE_TICK_MS = 30_000, REFRESH_TIMEOUT_MS = 15_000;
+const RECONNECT_BASE_MS = 2_000, RECONNECT_MAX_MS = 30_000;
 const DEFAULT_REVIEW = { level: 'muted', label: 'NO REVIEW', title: 'No review required' };
 const PRIORITY_ORDER = { error: 0, attention: 1, stale: 2, ready: 3, waiting: 4, muted: 5 };
+const SUMMARY_LABELS = [['error', n => `${n} ${n === 1 ? 'needs' : 'need'} action`], ['attention', 'your review'], ['stale', 'stale'], ['ready', 'ready'], ['waiting', 'waiting'], ['muted', 'draft']];
+const REPO_LABELS = [['error', 'error'], ['attention', 'attention'], ['stale', 'stale'], ['waiting', 'waiting'], ['ready', 'ready'], ['muted', 'draft']];
 
-let state = null;
-let clientError = null;
-let refreshBusy = false;
-let tokenBusy = false;
-let tokenMessage = null;
-let lastWatchedKey = null;
+let state = null, refreshBusy = false, refreshTimer = null, tokenBusy = false, tokenMessage = null, lastWatchedKey = null;
+let eventSource = null, hideTimer = null, reconnectTimer = null, reconnectDelay = RECONNECT_BASE_MS, pausedByVisibility = false;
+const filters = { scope: 'all', hideDrafts: false, hideEmpty: false, query: '', sort: 'priority' };
 
-let eventSource = null;
-let hideTimer = null;
-let pausedByVisibility = false;
-let fallbackFetched = false;
-
-const filters = {
-  scope: 'all',
-  hideDrafts: false,
-  hideEmpty: false,
-  query: '',
-  sort: 'priority'
+const collapsedRepos = (() => {
+  try { const p = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]'); return new Set(Array.isArray(p) ? p.filter(v => typeof v === 'string') : []); }
+  catch { return new Set(); }
+})();
+const saveCollapsedRepos = () => { try { localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsedRepos])); } catch {} };
+const esc = v => String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const badgeClass = v => String(v || 'UNKNOWN').toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+const watchedRepoSet = () => new Set(Object.keys(state?.repos || {}).map(r => r.toLowerCase()));
+const hasActivePrFilter = () => filters.scope !== 'all' || filters.hideDrafts || filters.query.trim().length > 0;
+const ts = iso => { const ms = iso ? Date.parse(iso) : NaN; return Number.isFinite(ms) ? ms : NaN; };
+const age = iso => {
+  const ms = ts(iso), s = Number.isFinite(ms) ? Math.max(0, Math.floor((Date.now() - ms) / 1000)) : -1;
+  return s < 0 ? '—' : s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`;
 };
+const formatUpdated = iso => { const f = age(iso); return f === '—' ? 'Not updated' : `Updated ${f} ago`; };
+const safeHref = url => { try { const u = new URL(String(url || '')); return u.protocol === 'https:' ? u.href : null; } catch { return null; } };
+const setBanner = (sel, msg = '') => { const el = $(sel); el.hidden = !msg; el.textContent = msg; };
+const setStatusNote = (el, text, isError = false) => { el.textContent = text; el.classList.toggle('is-error', isError); };
+const countLevels = prs => prs.reduce((c, pr) => ((c[pr.status?.level || 'muted'] = (c[pr.status?.level || 'muted'] || 0) + 1), c), {});
+const levelParts = (counts, labels) => labels.flatMap(([k, l]) => counts[k] ? [typeof l === 'function' ? l(counts[k]) : `${counts[k]} ${l}`] : []);
 
-const collapsedRepos = loadCollapsedRepos();
-
-function loadCollapsedRepos() {
-  try {
-    const raw = localStorage.getItem(COLLAPSED_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return new Set(Array.isArray(parsed) ? parsed.filter(v => typeof v === 'string') : []);
-  } catch {
-    return new Set();
-  }
+async function withBusy(btn, busyText, fn, restore = true) {
+  if (btn.disabled) return;
+  const idle = btn.textContent;
+  btn.disabled = true; btn.textContent = busyText;
+  let ok = false;
+  try { const res = await fn(); ok = true; return res; }
+  finally { if (restore || !ok) { btn.disabled = false; btn.textContent = idle; } }
 }
 
-function saveCollapsedRepos() {
-  try {
-    localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsedRepos]));
-  } catch {
-    // Ignore storage errors (e.g. private mode / quota)
-  }
-}
-
-function esc(value) {
-  return String(value ?? '').replace(/[&<>"']/g, ch => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  }[ch]));
-}
-
-function plural(count, one, many = `${one}s`) {
-  return `${count} ${count === 1 ? one : many}`;
-}
-
-function timestamp(iso) {
-  if (!iso) return NaN;
-  const ms = Date.parse(iso);
-  return Number.isFinite(ms) ? ms : NaN;
-}
-
-function age(iso) {
-  const ms = timestamp(iso);
-  if (!Number.isFinite(ms)) return '—';
-  const seconds = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
-  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h`;
-  return `${Math.floor(seconds / 86400)}d`;
-}
-
-function badgeClass(value) {
-  return String(value || 'UNKNOWN').toLowerCase().replaceAll('_', '-');
-}
-
-function safeHref(url) {
-  try {
-    const parsed = new URL(String(url || ''));
-    return parsed.protocol === 'https:' ? parsed.href : null;
-  } catch {
-    return null;
-  }
-}
-
-function getReview(pr) {
-  return pr.review || DEFAULT_REVIEW;
-}
-
-function countLevels(prs) {
-  const counts = {};
-  for (const pr of prs) {
-    const level = pr.status?.level || 'muted';
-    counts[level] = (counts[level] || 0) + 1;
-  }
-  return counts;
-}
-
-function formatRepoCounts(visible, total, isFiltered) {
-  const counts = countLevels(visible);
-  const parts = [
-    isFiltered && visible.length !== total
-      ? `${visible.length}/${plural(total, 'PR')}`
-      : plural(total, 'PR')
-  ];
-  if (counts.error) parts.push(`${counts.error} error`);
-  if (counts.attention) parts.push(`${counts.attention} attention`);
-  if (counts.stale) parts.push(`${counts.stale} stale`);
-  if (counts.waiting) parts.push(`${counts.waiting} waiting`);
-  if (counts.ready) parts.push(`${counts.ready} ready`);
-  if (counts.muted) parts.push(`${counts.muted} draft`);
-  return parts.join(' · ');
+async function json(url, method = 'GET', body) {
+  const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  const data = res.status === 204 ? null : await res.json().catch(() => null);
+  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  return data;
 }
 
 function matchesFilter(repo, pr) {
   if (filters.hideDrafts && pr.isDraft) return false;
-
   if (filters.scope === 'error' && pr.status?.level !== 'error') return false;
-  if (filters.scope === 'attention') {
-    const isYourReview = pr.status?.level === 'attention' || getReview(pr).level === 'attention';
-    if (!isYourReview) return false;
-  }
-  if (filters.scope === 'mine') {
-    const viewer = state?.viewerLogin?.toLowerCase();
-    const author = pr.author?.login?.toLowerCase();
-    if (!viewer || author !== viewer) return false;
-  }
-
+  if (filters.scope === 'attention' && pr.status?.level !== 'attention' && (pr.review || DEFAULT_REVIEW).level !== 'attention') return false;
+  if (filters.scope === 'mine' && (!state?.viewerLogin || pr.author?.login?.toLowerCase() !== state.viewerLogin.toLowerCase())) return false;
   const q = filters.query.trim().toLowerCase();
-  if (!q) return true;
-
-  const haystack = [
-    repo,
-    pr.title,
-    `#${pr.number}`,
-    pr.author?.login ? `@${pr.author.login}` : 'ghost',
-    pr.baseRefName
-  ].join(' ').toLowerCase();
-
-  return haystack.includes(q);
+  return !q || [repo, pr.title, `#${pr.number}`, pr.author?.login ? `@${pr.author.login}` : 'ghost', pr.baseRefName].join(' ').toLowerCase().includes(q);
 }
 
 function sortPrs(list) {
-  const sorted = [...list];
-  sorted.sort((a, b) => {
+  return [...list].sort((a, b) => {
     if (filters.sort === 'number') return (b.number || 0) - (a.number || 0);
     if (filters.sort === 'priority') {
-      const rankA = PRIORITY_ORDER[a.status?.level] ?? 99;
-      const rankB = PRIORITY_ORDER[b.status?.level] ?? 99;
-      if (rankA !== rankB) return rankA - rankB;
+      const rankDiff = (PRIORITY_ORDER[a.status?.level] ?? 99) - (PRIORITY_ORDER[b.status?.level] ?? 99);
+      if (rankDiff !== 0) return rankDiff;
     }
-    const timeA = timestamp(a.updatedAt);
-    const timeB = timestamp(b.updatedAt);
+    const timeA = ts(a.updatedAt), timeB = ts(b.updatedAt);
     const diff = (Number.isFinite(timeB) ? timeB : -Infinity) - (Number.isFinite(timeA) ? timeA : -Infinity);
-    if (diff !== 0) return diff;
-    return (b.number || 0) - (a.number || 0);
+    return diff !== 0 ? diff : (b.number || 0) - (a.number || 0);
   });
-  return sorted;
-}
-
-function hasActivePrFilter() {
-  return filters.scope !== 'all' || filters.hideDrafts || filters.query.trim().length > 0;
 }
 
 function renderPrRow(pr) {
-  const review = getReview(pr);
-  const href = safeHref(pr.url);
+  const review = pr.review || DEFAULT_REVIEW, href = safeHref(pr.url), tag = href ? 'a' : 'div';
+  const linkAttrs = href ? ` href="${esc(href)}" target="_blank" rel="noopener noreferrer"` : '';
   const reasons = Array.isArray(pr.status?.reasons) ? pr.status.reasons.join(' · ') : '';
+  const tLabel = plural(pr.unresolvedThreads, 'unresolved thread');
   const threads = pr.unresolvedThreads > 0
-    ? `<span class="threads" title="${plural(pr.unresolvedThreads, 'unresolved thread')}">💬 ${pr.unresolvedThreads}</span>`
-    : '';
-
-  const content = `
-    <span class="title-cell">
-      <span class="title">#${esc(pr.number)} ${esc(pr.title)}</span>
-      ${threads}
-    </span>
+    ? `<span class="badge threads" aria-label="${tLabel}" title="${tLabel}"><span aria-hidden="true">💬</span> ${pr.unresolvedThreads}</span>` : '';
+  return `<${tag} class="pr"${linkAttrs} title="${esc(reasons)}">
+    <span class="title-cell"><span class="title">#${esc(pr.number)} ${esc(pr.title)}</span>${threads}</span>
     <span class="author">@${esc(pr.author?.login || 'ghost')}</span>
-    <span class="badge target optional" title="Target branch">${esc(pr.baseRefName || '?')}</span>
+    <span class="badge optional" title="Target branch">${esc(pr.baseRefName || '?')}</span>
     <span class="badge ci-${badgeClass(pr.ciState)} optional">CI ${esc(pr.ciState || 'UNKNOWN')}</span>
     <span class="badge pr-${badgeClass(pr.mergeStateStatus)} optional">${esc(pr.mergeStateStatus || 'UNKNOWN')}</span>
     <span class="badge review-${badgeClass(review.level)} optional" title="${esc(review.title)}">${esc(review.label)}</span>
     <span class="status ${badgeClass(pr.status?.level || 'muted')}">${esc(pr.status?.label || 'Unknown')}</span>
     <span class="age" data-time="${esc(pr.updatedAt || '')}">${age(pr.updatedAt)}</span>
-  `;
-
-  if (href) {
-    return `<a class="pr" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${esc(reasons)}">${content}</a>`;
-  }
-  return `<div class="pr" title="${esc(reasons)}">${content}</div>`;
+  </${tag}>`;
 }
 
 function renderTree() {
   if (!state) return;
-
-  const entries = Object.entries(state.repos || {});
-  const hasRepos = entries.length > 0;
-  $('#toolbar').hidden = !hasRepos;
-  $('#empty').hidden = hasRepos;
-
-  if (!hasRepos) {
-    $('#tree').innerHTML = '';
-    $('#noMatches').hidden = true;
-    return;
-  }
-
-  const prFiltered = hasActivePrFilter();
-  const blocks = [];
+  const entries = Object.entries(state.repos || {}), hasRepos = entries.length > 0;
+  $('#toolbar').hidden = !hasRepos; $('#empty').hidden = hasRepos;
+  if (!hasRepos) { $('#tree').innerHTML = ''; $('#noMatches').hidden = true; return; }
+  const prFiltered = hasActivePrFilter(), blocks = [];
   let totalVisible = 0;
-
   for (const [repo, list] of entries) {
-    const visible = sortPrs(list.filter(pr => matchesFilter(repo, pr)));
-    const repoError = state.repoErrors?.[repo];
-    if (filters.hideEmpty && visible.length === 0 && !repoError) continue;
+    const visible = sortPrs(list.filter(pr => matchesFilter(repo, pr))), repoError = state.repoErrors?.[repo];
+    if (filters.hideEmpty && !visible.length && !repoError) continue;
     totalVisible += visible.length;
-
     const collapsed = collapsedRepos.has(repo);
-    const countsText = formatRepoCounts(visible, list.length, prFiltered);
-    const errorHtml = repoError
-      ? `<div class="repo-error" role="alert">${esc(repoError)}</div>`
-      : '';
-    const rowsHtml = visible.length
-      ? `<div class="repo-list"${collapsed ? ' hidden' : ''}>${visible.map(renderPrRow).join('')}</div>`
-      : '';
-
-    blocks.push(`
-      <article class="repo">
-        <button type="button" class="repo-head" data-toggle-repo="${esc(repo)}" aria-expanded="${!collapsed}">
-          <span class="repo-name"><span class="chevron" aria-hidden="true">${collapsed ? '▶' : '▼'}</span> ${esc(repo)}</span>
-          <span class="counts">${esc(countsText)}</span>
-        </button>
-        ${errorHtml}
-        ${rowsHtml}
-      </article>
-    `);
+    const prCount = prFiltered && visible.length !== list.length ? `${visible.length}/${plural(list.length, 'PR')}` : plural(list.length, 'PR');
+    const countsText = [prCount, ...levelParts(countLevels(visible), REPO_LABELS)].join(' · ');
+    blocks.push(`<article class="repo">
+      <h2 class="repo-heading"><button type="button" class="repo-head" data-toggle-repo="${esc(repo)}" aria-expanded="${!collapsed}">
+        <span class="repo-name"><span class="chevron" aria-hidden="true">${collapsed ? '▶' : '▼'}</span> ${esc(repo)}</span>
+        <span class="counts">${esc(countsText)}</span>
+      </button></h2>${repoError ? `<div class="repo-error">${esc(repoError)}</div>` : ''}${visible.length ? `<div class="repo-list"${collapsed ? ' hidden' : ''}>${visible.map(renderPrRow).join('')}</div>` : ''}
+    </article>`);
   }
-
   $('#tree').innerHTML = blocks.join('');
   $('#noMatches').hidden = blocks.length > 0 && (!prFiltered || totalVisible > 0);
 }
 
-function renderError() {
-  const message = state?.lastError || clientError || '';
-  const el = $('#error');
-  el.hidden = !message;
-  el.textContent = message;
-}
-
-function syncRefreshButton() {
-  const btn = $('#refresh');
-  const busy = refreshBusy || Boolean(state?.refreshing);
-  btn.disabled = busy;
-  btn.textContent = busy ? '↻ Refreshing…' : '↻ Refresh';
-}
-
-function setStatusNote(el, text, isError = false) {
-  el.textContent = text;
-  el.classList.toggle('is-error', isError);
-}
+const clearRefreshBusy = () => { refreshBusy = false; clearTimeout(refreshTimer); refreshTimer = null; };
+const syncRefreshButton = () => { const b = $('#refresh'), busy = refreshBusy || Boolean(state?.refreshing); b.disabled = busy; b.textContent = busy ? '↻ Refreshing…' : '↻ Refresh'; };
+const setAddBtn = (b, repo, added) => { b.textContent = added ? 'Added' : 'Add'; b.disabled = added; b.setAttribute('aria-label', added ? `${repo} added` : `Add ${repo}`); };
 
 function renderTokenSection() {
   if (!state) return;
-  const input = $('#token');
-  const submit = $('#tokenSubmit');
-  const status = $('#tokenStatus');
-
-  if (state.tokenManaged) {
-    input.disabled = true;
-    submit.disabled = true;
-    const identity = state.viewerLogin ? ` · Connected as @${state.viewerLogin}` : '';
-    setStatusNote(status, `Token is managed by the deployment${identity}`);
-    return;
-  }
-
-  input.disabled = tokenBusy;
-  submit.disabled = tokenBusy;
-
-  if (tokenMessage) {
-    setStatusNote(status, tokenMessage.text, tokenMessage.isError);
-  } else if (state.configured && state.viewerLogin) {
-    setStatusNote(status, `Connected as @${state.viewerLogin}`);
-  } else if (state.configured) {
-    setStatusNote(status, 'Token configured');
-  } else {
-    setStatusNote(status, 'No token configured');
-  }
-}
-
-function watchedRepoSet() {
-  return new Set(Object.keys(state?.repos || {}).map(repo => repo.toLowerCase()));
-}
-
-function syncSearchResultButtons() {
-  const watched = watchedRepoSet();
-  document.querySelectorAll('#results [data-add]').forEach(btn => {
-    const repo = btn.dataset.add || '';
-    const isAdded = watched.has(repo.toLowerCase());
-    if (isAdded) {
-      btn.textContent = 'Added';
-      btn.disabled = true;
-    } else if (btn.textContent === 'Added') {
-      btn.textContent = 'Add';
-      btn.disabled = false;
-    }
-  });
+  const input = $('#token'), submit = $('#tokenSubmit'), status = $('#tokenStatus');
+  input.disabled = submit.disabled = state.tokenManaged || tokenBusy;
+  if (state.tokenManaged) return setStatusNote(status, `Token is managed by the deployment${state.viewerLogin ? ` · Connected as @${state.viewerLogin}` : ''}`);
+  if (tokenMessage) return setStatusNote(status, tokenMessage.text, tokenMessage.isError);
+  setStatusNote(status, state.configured ? (state.viewerLogin ? `Connected as @${state.viewerLogin}` : 'Token configured') : 'No token configured');
 }
 
 function renderWatched() {
   if (!state) return;
-  const repos = Object.keys(state.repos || {});
-  const key = repos.join('\n');
-  if (key === lastWatchedKey) {
-    syncSearchResultButtons();
-    return;
+  const repos = Object.keys(state.repos || {}), key = repos.join('\n');
+  if (key !== lastWatchedKey) {
+    lastWatchedKey = key;
+    $('#watched').innerHTML = repos.length
+      ? `<h4>Watched</h4>${repos.map(r => `<div class="repo-option"><span>${esc(r)}</span><button type="button" data-remove="${esc(r)}" aria-label="Remove ${esc(r)}">Remove</button></div>`).join('')}`
+      : '';
   }
-  lastWatchedKey = key;
-
-  $('#watched').innerHTML = repos.length
-    ? `<h4>Watched</h4>${repos.map(repo => `
-        <div class="repo-option">
-          <span>${esc(repo)}</span>
-          <button type="button" data-remove="${esc(repo)}">Remove</button>
-        </div>
-      `).join('')}`
-    : '';
-
-  syncSearchResultButtons();
-}
-
-function updateRelativeTimes() {
-  document.querySelectorAll('[data-time]').forEach(el => {
-    const iso = el.dataset.time;
-    if (!iso) return;
-    const formatted = age(iso);
-    if (el.dataset.timeKind === 'updated') {
-      el.textContent = formatted === '—' ? 'Not updated' : `Updated ${formatted} ago`;
-    } else {
-      el.textContent = formatted;
-    }
+  const watched = watchedRepoSet();
+  $$('#results [data-add]').forEach(btn => {
+    const repo = btn.dataset.add || '', isAdded = watched.has(repo.toLowerCase());
+    if (isAdded || btn.textContent === 'Added') setAddBtn(btn, repo, isAdded);
   });
 }
 
+const updateRelativeTimes = () => $$('[data-time]').forEach(el => {
+  if (el.dataset.time) el.textContent = el.dataset.timeKind === 'updated' ? formatUpdated(el.dataset.time) : age(el.dataset.time);
+});
+
 function render(next) {
-  state = next;
-  clientError = null;
-
-  const entries = Object.entries(state.repos || {});
-  const prs = entries.flatMap(([, list]) => list);
-  const counts = countLevels(prs);
-  const ci = prs.reduce(
-    (acc, pr) => ({
-      queued: acc.queued + (pr.checks?.queued || 0),
-      running: acc.running + (pr.checks?.running || 0)
-    }),
-    { queued: 0, running: 0 }
-  );
-
-  const summaryParts = [plural(entries.length, 'repo'), plural(prs.length, 'open PR')];
-  if (counts.error) summaryParts.push(`${counts.error} ${counts.error === 1 ? 'needs' : 'need'} action`);
-  if (counts.attention) summaryParts.push(`${counts.attention} your review`);
-  if (counts.stale) summaryParts.push(`${counts.stale} stale`);
-  if (counts.ready) summaryParts.push(`${counts.ready} ready`);
-  if (counts.waiting) summaryParts.push(`${counts.waiting} waiting`);
-  if (counts.muted) summaryParts.push(`${counts.muted} draft`);
-  if (ci.queued) summaryParts.push(`${ci.queued} CI queued`);
-  if (ci.running) summaryParts.push(`${ci.running} CI running`);
-  $('#summary').textContent = summaryParts.join(' · ');
-
+  state = next; clearRefreshBusy();
+  const entries = Object.entries(state.repos || {}), prs = entries.flatMap(([, list]) => list);
+  const ci = prs.reduce((a, p) => ({ queued: a.queued + (p.checks?.queued || 0), running: a.running + (p.checks?.running || 0) }), { queued: 0, running: 0 });
+  const parts = [plural(entries.length, 'repo'), plural(prs.length, 'open PR'), ...levelParts(countLevels(prs), SUMMARY_LABELS)];
+  if (ci.queued) parts.push(`${ci.queued} CI queued`);
+  if (ci.running) parts.push(`${ci.running} CI running`);
+  $('#summary').textContent = parts.join(' · ');
   const freshness = $('#freshness');
-  if (state.lastUpdate) {
-    freshness.dataset.time = state.lastUpdate;
-    const formatted = age(state.lastUpdate);
-    freshness.textContent = formatted === '—' ? 'Not updated' : `Updated ${formatted} ago`;
-  } else {
-    delete freshness.dataset.time;
-    freshness.textContent = 'Not updated';
-  }
-
-  $('#quota').textContent = state.rateLimit
-    ? `API ${state.rateLimit.remaining}/${state.rateLimit.limit}`
-    : '';
-
-  renderError();
-  syncRefreshButton();
-  renderTree();
-  renderTokenSection();
-  renderWatched();
+  if (state.lastUpdate) { freshness.dataset.time = state.lastUpdate; freshness.textContent = formatUpdated(state.lastUpdate); }
+  else { delete freshness.dataset.time; freshness.textContent = 'Not updated'; }
+  $('#quota').textContent = state.rateLimit ? `API ${state.rateLimit.remaining}/${state.rateLimit.limit}` : '';
+  setBanner('#error', state.lastError || '');
+  syncRefreshButton(); renderTree(); renderTokenSection(); renderWatched();
 }
 
 function syncToolbarUI() {
-  document.querySelectorAll('.chip[data-filter]').forEach(btn => {
-    btn.setAttribute('aria-pressed', String(btn.dataset.filter === filters.scope));
-  });
-  document.querySelectorAll('.chip[data-toggle]').forEach(btn => {
-    btn.setAttribute('aria-pressed', String(Boolean(filters[btn.dataset.toggle])));
-  });
-  $('#filterSearch').value = filters.query;
-  $('#sortSelect').value = filters.sort;
+  $$('.chip[data-filter]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.filter === filters.scope)));
+  $$('.chip[data-toggle]').forEach(b => b.setAttribute('aria-pressed', String(Boolean(filters[b.dataset.toggle]))));
+  $('#filterSearch').value = filters.query; $('#sortSelect').value = filters.sort;
 }
 
-function resetFilters() {
-  filters.scope = 'all';
-  filters.hideDrafts = false;
-  filters.hideEmpty = false;
-  filters.query = '';
-  syncToolbarUI();
-  renderTree();
-}
-
-async function json(url, options) {
-  const response = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options
-  });
-  const body = response.status === 204 ? null : await response.json().catch(() => null);
-  if (!response.ok) throw new Error(body?.error || `HTTP ${response.status}`);
-  return body;
-}
-
-function setConnectionStatus(message) {
-  const el = $('#connection');
-  el.hidden = !message;
-  el.textContent = message || '';
-}
-
-function closeEvents() {
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
-  }
-}
+const closeEvents = () => { clearTimeout(reconnectTimer); reconnectTimer = null; if (eventSource) { eventSource.close(); eventSource = null; } };
+const armHideTimer = () => { clearTimeout(hideTimer); hideTimer = setTimeout(() => { pausedByVisibility = true; closeEvents(); }, HIDDEN_PAUSE_MS); };
+const scheduleReconnect = () => {
+  if (pausedByVisibility || reconnectTimer) return;
+  const delay = reconnectDelay;
+  reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
+  reconnectTimer = setTimeout(() => { reconnectTimer = null; if (!pausedByVisibility) connectEvents(); }, delay);
+};
 
 function connectEvents() {
   closeEvents();
   const source = new EventSource('/api/events');
   eventSource = source;
-
-  source.onopen = () => {
-    setConnectionStatus('');
-  };
-
-  source.onmessage = event => {
-    try {
-      setConnectionStatus('');
-      render(JSON.parse(event.data));
-    } catch {
-      // Ignore malformed event payload
-    }
-  };
-
+  source.onopen = () => { if (source !== eventSource) return; reconnectDelay = RECONNECT_BASE_MS; setBanner('#connection'); };
+  source.onmessage = ev => { if (source !== eventSource) return; try { setBanner('#connection'); render(JSON.parse(ev.data)); } catch {} };
   source.onerror = () => {
-    if (pausedByVisibility) return;
-    setConnectionStatus('Connection lost — reconnecting…');
-    if (!state && !fallbackFetched) {
-      fallbackFetched = true;
-      json('/api/state').then(render).catch(() => {});
-    }
+    if (source !== eventSource || pausedByVisibility) return;
+    setBanner('#connection', 'Connection lost — reconnecting…');
+    if (source.readyState === EventSource.CLOSED) { closeEvents(); scheduleReconnect(); }
   };
 }
 
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') {
-    clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => {
-      pausedByVisibility = true;
-      closeEvents();
-    }, HIDDEN_PAUSE_MS);
-  } else {
-    clearTimeout(hideTimer);
-    hideTimer = null;
-    updateRelativeTimes();
-    if (pausedByVisibility || !eventSource) {
-      pausedByVisibility = false;
-      setConnectionStatus('Reconnecting…');
-      connectEvents();
-    }
+on(document, 'visibilitychange', () => {
+  if (document.visibilityState === 'hidden') return armHideTimer();
+  clearTimeout(hideTimer); hideTimer = null; updateRelativeTimes();
+  if (pausedByVisibility || !eventSource || eventSource.readyState === EventSource.CLOSED) {
+    pausedByVisibility = false; reconnectDelay = RECONNECT_BASE_MS;
+    setBanner('#connection', 'Reconnecting…'); connectEvents();
   }
 });
 
-// Toolbar interactions
-$('#toolbar').addEventListener('click', event => {
-  const filterBtn = event.target.closest('.chip[data-filter]');
-  if (filterBtn) {
-    filters.scope = filterBtn.dataset.filter;
-    syncToolbarUI();
-    renderTree();
-    return;
-  }
-
-  const toggleBtn = event.target.closest('.chip[data-toggle]');
-  if (toggleBtn) {
-    const key = toggleBtn.dataset.toggle;
-    filters[key] = !filters[key];
-    syncToolbarUI();
-    renderTree();
-  }
+on('#toolbar', 'click', ev => {
+  const f = ev.target.closest('.chip[data-filter]'), t = ev.target.closest('.chip[data-toggle]');
+  if (f) filters.scope = f.dataset.filter; else if (t) filters[t.dataset.toggle] = !filters[t.dataset.toggle]; else return;
+  syncToolbarUI(); renderTree();
 });
-
-$('#filterSearch').addEventListener('input', event => {
-  filters.query = event.target.value;
-  renderTree();
+on('#filterSearch', 'input', ev => { filters.query = ev.target.value; renderTree(); });
+on('#filterSearch', 'keydown', ev => {
+  if (ev.key !== 'Escape') return;
+  if (filters.query) { ev.preventDefault(); filters.query = ''; $('#filterSearch').value = ''; renderTree(); } else $('#filterSearch').blur();
 });
-
-$('#filterSearch').addEventListener('keydown', event => {
-  if (event.key !== 'Escape') return;
-  if (filters.query) {
-    event.preventDefault();
-    filters.query = '';
-    $('#filterSearch').value = '';
-    renderTree();
-  } else {
-    $('#filterSearch').blur();
-  }
+on('#sortSelect', 'change', ev => { filters.sort = ev.target.value; renderTree(); });
+on('#resetFilters', 'click', () => { Object.assign(filters, { scope: 'all', hideDrafts: false, hideEmpty: false, query: '' }); syncToolbarUI(); renderTree(); });
+on(document, 'keydown', ev => {
+  if (ev.key !== '/' || ev.ctrlKey || ev.metaKey || ev.altKey || $('#settingsDialog').open || $('#toolbar').hidden) return;
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || document.activeElement?.isContentEditable) return;
+  ev.preventDefault(); $('#filterSearch').focus(); $('#filterSearch').select();
 });
-
-$('#sortSelect').addEventListener('change', event => {
-  filters.sort = event.target.value;
-  renderTree();
-});
-
-$('#resetFilters').addEventListener('click', resetFilters);
-
-document.addEventListener('keydown', event => {
-  if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey) return;
-  if ($('#settingsDialog').open) return;
-  const tag = document.activeElement?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) return;
-  if ($('#toolbar').hidden) return;
-
-  event.preventDefault();
-  $('#filterSearch').focus();
-  $('#filterSearch').select();
-});
-
-// Collapsible repository headers
-$('#tree').addEventListener('click', event => {
-  const btn = event.target.closest('[data-toggle-repo]');
+on('#tree', 'click', ev => {
+  const btn = ev.target.closest('[data-toggle-repo]');
   if (!btn) return;
-  const repo = btn.dataset.toggleRepo;
-  if (collapsedRepos.has(repo)) collapsedRepos.delete(repo);
-  else collapsedRepos.add(repo);
+  const repo = btn.dataset.toggleRepo, isCollapsed = !collapsedRepos.has(repo);
+  if (isCollapsed) collapsedRepos.add(repo); else collapsedRepos.delete(repo);
   saveCollapsedRepos();
-  renderTree();
+  btn.setAttribute('aria-expanded', String(!isCollapsed));
+  const chevron = btn.querySelector('.chevron'), list = btn.closest('.repo')?.querySelector('.repo-list');
+  if (chevron) chevron.textContent = isCollapsed ? '▶' : '▼';
+  if (list) list.hidden = isCollapsed;
 });
+$$('#settings, .open-settings').forEach(btn => on(btn, 'click', () => {
+  tokenMessage = null; setStatusNote($('#addRepoStatus'), ''); renderTokenSection(); $('#settingsDialog').showModal();
+}));
 
-// Header & empty-state actions
-function openSettings() {
-  tokenMessage = null;
-  setStatusNote($('#addRepoStatus'), '');
-  renderTokenSection();
-  $('#settingsDialog').showModal();
-}
-
-$('#settings').addEventListener('click', openSettings);
-document.querySelectorAll('.open-settings').forEach(btn => btn.addEventListener('click', openSettings));
-
-$('#refresh').addEventListener('click', async () => {
+on('#refresh', 'click', async () => {
   if (refreshBusy) return;
-  refreshBusy = true;
-  syncRefreshButton();
+  refreshBusy = true; syncRefreshButton();
+  let waitForPush = false;
   try {
-    await json('/api/refresh', { method: 'POST' });
-    clientError = null;
-    renderError();
-  } catch (err) {
-    clientError = err.message;
-    renderError();
-  } finally {
-    refreshBusy = false;
-    syncRefreshButton();
-  }
+    const data = await json('/api/refresh', 'POST');
+    setBanner('#error', state?.lastError || '');
+    if (data?.refreshing && eventSource?.readyState === EventSource.OPEN) {
+      waitForPush = true; clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => { clearRefreshBusy(); syncRefreshButton(); }, REFRESH_TIMEOUT_MS);
+    }
+  } catch (err) { setBanner('#error', state?.lastError || err.message); }
+  finally { if (!waitForPush) clearRefreshBusy(); syncRefreshButton(); }
 });
 
-// Settings dialog actions
-$('#tokenForm').addEventListener('submit', async event => {
-  event.preventDefault();
-  if (tokenBusy || state?.tokenManaged) return;
-
-  const input = $('#token');
-  const submit = $('#tokenSubmit');
-  tokenBusy = true;
-  input.disabled = true;
-  submit.disabled = true;
-  submit.textContent = 'Saving…';
-
+on('#tokenForm', 'submit', async ev => {
+  ev.preventDefault();
+  const submit = $('#tokenSubmit'), input = $('#token');
+  if (tokenBusy || submit.disabled || state?.tokenManaged) return;
+  tokenBusy = true; input.disabled = true;
   try {
-    const data = await json('/api/token', {
-      method: 'POST',
-      body: JSON.stringify({ token: input.value })
+    await withBusy(submit, 'Saving…', async () => {
+      const data = await json('/api/token', 'POST', { token: input.value });
+      input.value = ''; tokenMessage = { text: `Connected as @${data.login}`, isError: false };
     });
-    input.value = '';
-    tokenMessage = { text: `Connected as @${data.login}`, isError: false };
-  } catch (err) {
-    tokenMessage = { text: err.message, isError: true };
-  } finally {
-    tokenBusy = false;
-    submit.textContent = 'Save token';
-    renderTokenSection();
-  }
+  } catch (err) { tokenMessage = { text: err.message, isError: true }; }
+  finally { tokenBusy = false; renderTokenSection(); }
 });
 
-$('#addRepoForm').addEventListener('submit', async event => {
-  event.preventDefault();
-  const input = $('#repoInput');
-  const btn = $('#addRepoBtn');
-  const status = $('#addRepoStatus');
+on('#addRepoForm', 'submit', async ev => {
+  ev.preventDefault();
+  const btn = $('#addRepoBtn'), input = $('#repoInput'), status = $('#addRepoStatus');
+  if (btn.disabled) return;
   const repository = input.value.trim();
-
-  if (!/^[^/\s]+\/[^/\s]+$/.test(repository)) {
-    setStatusNote(status, 'Use owner/repository', true);
-    return;
-  }
-
-  btn.disabled = true;
-  btn.textContent = 'Adding…';
+  if (!/^[^/\s]+\/[^/\s]+$/.test(repository)) return setStatusNote(status, 'Use owner/repository', true);
   setStatusNote(status, '');
-
-  try {
-    await json('/api/repositories', {
-      method: 'POST',
-      body: JSON.stringify({ repository })
-    });
-    input.value = '';
-    setStatusNote(status, `Added ${repository}`);
-  } catch (err) {
-    setStatusNote(status, err.message, true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Add';
-  }
+  await withBusy(btn, 'Adding…', async () => {
+    await json('/api/repositories', 'POST', { repository });
+    input.value = ''; setStatusNote(status, `Added ${repository}`);
+  }).catch(err => setStatusNote(status, err.message, true));
 });
 
-$('#searchForm').addEventListener('submit', async event => {
-  event.preventDefault();
-  const btn = $('#searchBtn');
-  const results = $('#results');
-
-  btn.disabled = true;
-  btn.textContent = 'Searching…';
+on('#searchForm', 'submit', async ev => {
+  ev.preventDefault();
+  const btn = $('#searchBtn'), results = $('#results');
+  if (btn.disabled) return;
   results.textContent = 'Searching…';
-
-  try {
-    const repos = await json(`/api/repositories/search?q=${encodeURIComponent($('#search').value)}`);
+  await withBusy(btn, 'Searching…', async () => {
+    const repos = (await json(`/api/repositories/search?q=${encodeURIComponent($('#search').value)}`)).filter(r => r?.nameWithOwner);
     const watched = watchedRepoSet();
-    results.innerHTML = repos.length
-      ? repos.map(repo => {
-          const isAdded = watched.has(repo.nameWithOwner.toLowerCase());
-          return `
-            <div class="repo-option">
-              <span>${esc(repo.nameWithOwner)}${repo.isPrivate ? ' 🔒' : ''}</span>
-              <button type="button" data-add="${esc(repo.nameWithOwner)}"${isAdded ? ' disabled' : ''}>${isAdded ? 'Added' : 'Add'}</button>
-            </div>
-          `;
-        }).join('')
-      : 'No repositories found';
-  } catch (err) {
-    results.textContent = err.message;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Search';
-  }
+    results.innerHTML = repos.length ? repos.map(repo => {
+      const name = repo.nameWithOwner, isAdded = watched.has(name.toLowerCase());
+      return `<div class="repo-option"><span>${esc(name)}${repo.isPrivate ? ' 🔒' : ''}</span><button type="button" data-add="${esc(name)}" aria-label="${esc(isAdded ? `${name} added` : `Add ${name}`)}"${isAdded ? ' disabled' : ''}>${isAdded ? 'Added' : 'Add'}</button></div>`;
+    }).join('') : 'No repositories found';
+  }).catch(err => { results.textContent = err.message; });
 });
 
-$('#results').addEventListener('click', async event => {
-  const btn = event.target.closest('[data-add]');
-  if (!btn || btn.disabled) return;
-
-  const repository = btn.dataset.add;
-  btn.disabled = true;
-  btn.textContent = 'Adding…';
-
-  try {
-    await json('/api/repositories', {
-      method: 'POST',
-      body: JSON.stringify({ repository })
-    });
-    btn.textContent = 'Added';
-    setStatusNote($('#addRepoStatus'), '');
-  } catch (err) {
-    btn.disabled = false;
-    btn.textContent = 'Add';
-    setStatusNote($('#addRepoStatus'), err.message, true);
-  }
+on('#results', 'click', async ev => {
+  const btn = ev.target.closest('[data-add]'), repository = btn?.dataset.add;
+  if (!btn || !repository) return;
+  await withBusy(btn, 'Adding…', async () => {
+    await json('/api/repositories', 'POST', { repository });
+    setAddBtn(btn, repository, true); setStatusNote($('#addRepoStatus'), '');
+  }, false).catch(err => setStatusNote($('#addRepoStatus'), err.message, true));
 });
 
-$('#watched').addEventListener('click', async event => {
-  const btn = event.target.closest('[data-remove]');
-  if (!btn || btn.disabled) return;
-
-  const [owner, name] = (btn.dataset.remove || '').split('/');
-  btn.disabled = true;
-  btn.textContent = 'Removing…';
-
-  try {
-    await json(`/api/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, {
-      method: 'DELETE'
-    });
-  } catch (err) {
-    btn.disabled = false;
-    btn.textContent = 'Remove';
-    setStatusNote($('#addRepoStatus'), err.message, true);
-  }
+on('#watched', 'click', async ev => {
+  const btn = ev.target.closest('[data-remove]'), [owner, name] = (btn?.dataset.remove || '').split('/');
+  if (!btn || !owner || !name) return;
+  await withBusy(btn, 'Removing…', () => json(`/api/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, 'DELETE'), false)
+    .catch(err => setStatusNote($('#addRepoStatus'), err.message, true));
 });
 
 connectEvents();
+if (document.visibilityState === 'hidden') armHideTimer();
 setInterval(updateRelativeTimes, RELATIVE_TICK_MS);

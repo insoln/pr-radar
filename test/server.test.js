@@ -228,51 +228,35 @@ test('handles unconfigured token, POST /api/token, and queued POST /api/reposito
 });
 
 test('snapshot exposes review, tokenManaged, refreshing, and respects STALE_PR_HOURS', async t => {
-  const db = memoryDb();
-  db.addRepo('acme/repo');
-  db.setSetting('viewer_login', 'insoln');
-  db.setSetting('last_update', '2026-12-09T20:00:00.000Z');
-  db.replacePrs('acme/repo', [
-    { ...pr(10, 'Needs my review'), reviewDecision: 'REVIEW_REQUIRED', reviewRequests: [{ type: 'user', login: 'insoln' }] },
-    { ...pr(11, 'Three hours old'), updatedAt: '2026-12-09T17:00:00.000Z' }
-  ]);
-
+  const getState = srv => srv.json('/api/state').then(r => r.json());
+  const seed = prs => {
+    const d = memoryDb();
+    d.addRepo('acme/repo'); d.setSetting('viewer_login', 'insoln'); d.setSetting('last_update', '2026-12-09T20:00:00.000Z');
+    d.replacePrs('acme/repo', prs); return d;
+  };
   let releaseRefresh;
   const managed = await startServer(t, {
-    db,
+    db: seed([
+      { ...pr(10, 'Needs my review'), reviewDecision: 'REVIEW_REQUIRED', reviewRequests: [{ type: 'user', login: 'insoln' }] },
+      { ...pr(11, 'Three hours old'), updatedAt: '2026-12-09T17:00:00.000Z' }
+    ]),
     env: { STALE_PR_HOURS: '2' },
-    github: {
-      fetchPullRequests: async () => {
-        await new Promise(r => { releaseRefresh = r; });
-        return { prs: [pr(11, 'Three hours old')], rateLimit: { remaining: 4998, limit: 5000 } };
-      }
-    }
+    github: { fetchPullRequests: async () => (await new Promise(r => { releaseRefresh = r; }), { prs: [pr(11, 'Three hours old')], rateLimit: { remaining: 4998, limit: 5000 } }) }
   });
-
-  const initial = await managed.json('/api/state').then(r => r.json());
-  assert.equal(initial.tokenManaged, true);
-  assert.equal(initial.refreshing, false);
-  const byNum = Object.fromEntries(initial.repos['acme/repo'].map(item => [item.number, item]));
+  const initial = await getState(managed), byNum = Object.fromEntries(initial.repos['acme/repo'].map(p => [p.number, p]));
+  assert.deepEqual([initial.tokenManaged, initial.refreshing, byNum[11].status.level], [true, false, 'stale']);
   assert.deepEqual(byNum[10].review, { level: 'attention', label: 'YOUR REVIEW', title: 'Review requested from @insoln' });
   assert.deepEqual(byNum[11].review, { level: 'ready', label: 'APPROVED', title: 'Required review approved' });
-  assert.equal(byNum[11].status.level, 'stale');
 
   const sse = connectSse(t, managed.url);
   await sse.nextEvent();
-  await managed.json('/api/refresh', { method: 'POST' });
+  assert.deepEqual(await managed.json('/api/refresh', { method: 'POST' }).then(r => r.json()), { refreshing: true });
   await waitFor(() => Boolean(releaseRefresh));
-  assert.equal((await managed.json('/api/state').then(r => r.json())).refreshing, true);
+  assert.equal((await getState(managed)).refreshing, true);
   releaseRefresh();
-  const afterRefresh = await sse.nextEvent();
-  assert.equal(afterRefresh.refreshing, false);
-  assert.equal((await managed.json('/api/state').then(r => r.json())).refreshing, false);
+  assert.deepEqual([(await sse.nextEvent()).refreshing, (await getState(managed)).refreshing], [false, false]);
 
-  const fallbackDb = memoryDb();
-  fallbackDb.addRepo('acme/repo');
-  fallbackDb.setSetting('last_update', '2026-12-09T20:00:00.000Z');
-  fallbackDb.replacePrs('acme/repo', [{ ...pr(12, 'Three hours old'), updatedAt: '2026-12-09T17:00:00.000Z' }]);
-  const unmanaged = await startServer(t, { db: fallbackDb, managedToken: '', env: { STALE_PR_HOURS: '-3' } });
-  const unmanagedState = await unmanaged.json('/api/state').then(r => r.json());
-  assert.equal(unmanagedState.tokenManaged, false);
-  assert.equal(unmanagedState.repos['acme/repo'][0].status.level, 'ready');
+  const unmanaged = await startServer(t, { db: seed([{ ...pr(12, 'Three hours old'), updatedAt: '2026-12-09T17:00:00.000Z' }]), managedToken: '', env: { STALE_PR_HOURS: '-3' } });
+  const uState = await getState(unmanaged), res = await unmanaged.json('/api/refresh', { method: 'POST' });
+  assert.deepEqual([uState.tokenManaged, uState.repos['acme/repo'][0].status.level, res.status, await res.json()], [false, 'ready', 202, { refreshing: false }]);
 });

@@ -10,11 +10,7 @@ import { managedToken as readManagedToken, resolveToken, tokenMutationError } fr
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
-function parseStaleHours(value, fallback = 24) {
-  const text = String(value ?? '').trim();
-  const num = text ? Number(text) : NaN;
-  return Number.isFinite(num) && num > 0 ? num : fallback;
-}
+const parseStaleHours = (v, fb = 24) => { const n = Number(v ?? ''); return Number.isFinite(n) && n > 0 ? n : fb; };
 
 export function createDashboard({
   env = process.env,
@@ -48,22 +44,9 @@ export function createDashboard({
   function snapshot({ refreshing = poller.isRefreshing() } = {}) {
     const grouped = Object.fromEntries(db.repos().map(repo => [repo, []]));
     for (const pr of db.allPrs()) {
-      grouped[pr.repo]?.push({
-        ...pr,
-        status: classify(pr, now(), staleHours, viewerLogin),
-        review: reviewStatus(pr, viewerLogin)
-      });
+      grouped[pr.repo]?.push({ ...pr, status: classify(pr, now(), staleHours, viewerLogin), review: reviewStatus(pr, viewerLogin) });
     }
-    return {
-      configured: Boolean(token()),
-      tokenManaged: Boolean(managedToken),
-      refreshing,
-      viewerLogin,
-      repos: grouped,
-      lastUpdate,
-      lastError,
-      rateLimit
-    };
+    return { configured: Boolean(token()), tokenManaged: Boolean(managedToken), refreshing, viewerLogin, repos: grouped, lastUpdate, lastError, rateLimit };
   }
 
   function send(client, data, req) {
@@ -160,7 +143,7 @@ export function createDashboard({
     broadcast();
     res.status(204).end();
   });
-  app.post('/api/refresh', (_req, res) => { void poller.triggerRefresh(); res.status(202).json({ refreshing: true }); });
+  app.post('/api/refresh', (_req, res) => { const refreshing = Boolean(token()); if (refreshing) void poller.triggerRefresh(); res.status(202).json({ refreshing }); });
 
   function close(server, { forceConnections = false } = {}) {
     return (closing ??= (async () => {
