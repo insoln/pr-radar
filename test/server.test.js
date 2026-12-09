@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
-import { createDashboard } from '../src/server.js';
+import os from 'node:os';
+import path from 'node:path';
+import { createDashboard, parsePort } from '../src/server.js';
 
 const flush = () => new Promise(r => setImmediate(r));
 function createFakeClock(start = Date.parse('2026-12-09T20:00:00.000Z')) {
@@ -225,4 +228,117 @@ test('handles unconfigured token, POST /api/token, and queued POST /api/reposito
   assert.equal(withTwo.repos['acme/two'][0].title, 'acme/two');
   assert.equal((await slow.json('/api/repositories/acme/two', { method: 'DELETE' })).status, 204);
   assert.equal((await slowClient.nextEvent()).repos['acme/two'], undefined);
+});
+
+const rawReq = (url, { method = 'POST', path: p = '/api/refresh', headers = {}, body = '' } = {}) => new Promise((resolve, reject) => {
+  const { hostname, port } = new URL(url);
+  const req = http.request({ hostname, port, path: p, method, headers }, res => {
+    let data = ''; res.setEncoding('utf8'); res.on('data', c => { data += c; });
+    res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+  });
+  req.on('error', reject); req.end(body);
+});
+
+test('sets security headers, disables x-powered-by, and creates fresh dataDir with 0o700', async t => {
+  const { url } = await startServer(t);
+  const expected = {
+    'x-powered-by': null, 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
+    'content-security-policy': "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+  };
+  for (const route of ['/health', '/api/state', '/']) {
+    const res = await fetch(`${url}${route}`);
+    for (const [k, v] of Object.entries(expected)) assert.equal(res.headers.get(k), v, `${route}: ${k}`);
+  }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-radar-srv-')), dataDir = path.join(tmp, 'data');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const fresh = createDashboard({ dataDir, env: {}, db: memoryDb() });
+  t.after(() => fresh.close());
+  if (process.platform !== 'win32') assert.equal(fs.statSync(dataDir).mode & 0o777, 0o700);
+});
+
+test('enforces CSRF checks on mutating /api/* routes while allowing same-origin requests', async t => {
+  const { url } = await startServer(t, { managedToken: '' });
+  for (const [method, p, headers] of [
+    ['POST', '/api/refresh', { 'Sec-Fetch-Site': 'cross-site' }],
+    ['POST', '/api/refresh', { 'Sec-Fetch-Site': 'same-site' }],
+    ['DELETE', '/api/repositories/acme/repo', { 'Sec-Fetch-Site': 'cross-site' }],
+    ['POST', '/api/refresh', { Origin: '' }],
+    ['POST', '/api/refresh', { Origin: 'null' }],
+    ['POST', '/api/refresh', { Origin: 'https://evil.example' }],
+    ['POST', '/api/refresh', { Origin: 'http://127.0.0.1:1' }],
+    ['POST', '/api/refresh', { Origin: 'ftp://127.0.0.1' }],
+    ['POST', '/api/refresh', { Host: 'example.com:443', Origin: 'http://example.com' }]
+  ]) {
+    const res = await rawReq(url, { method, path: p, headers });
+    assert.equal(res.status, 403, `${method} ${p} ${JSON.stringify(headers)}`);
+    assert.deepEqual(JSON.parse(res.body), { error: 'Cross-site request blocked' });
+  }
+  for (const [opts, expected] of [
+    [{ headers: { Host: 'example.com:443', Origin: 'https://example.com' } }, 202],
+    [{ path: '/api/repositories', headers: { 'Content-Type': 'application/json', Origin: url, 'Sec-Fetch-Site': 'same-origin' }, body: '{"repository":"acme/repo"}' }, 201],
+    [{ method: 'DELETE', path: '/api/repositories/acme/repo', headers: { Origin: url, 'Sec-Fetch-Site': 'same-origin' } }, 204]
+  ]) assert.equal((await rawReq(url, opts)).status, expected);
+});
+
+test('returns JSON 400/413 for malformed, missing, or oversized bodies and validates repository names', async t => {
+  const { url, json } = await startServer(t, { managedToken: '' });
+  for (const [p, init, status, error] of [
+    ['/api/repositories', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"repository":' }, 400, 'Invalid JSON body'],
+    ['/api/repositories', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repository: 'a'.repeat(40_000) }) }, 413, 'Request body too large'],
+    ['/api/repositories', { method: 'POST' }, 400, 'Use owner/repository'],
+    ['/api/token', { method: 'POST' }, 400, 'Token is required']
+  ]) {
+    const res = await fetch(`${url}${p}`, init);
+    assert.equal(res.status, status);
+    assert.match(res.headers.get('content-type') || '', /application\/json/);
+    assert.deepEqual(await res.json(), { error });
+  }
+  const longOwner = `${'a'.repeat(40)}/repo`, longName = `acme/${'a'.repeat(101)}`;
+  for (const bad of ['', 'onlyowner', '/onlyname', 'acme/', './repo', '../repo', 'acme/.', 'acme/..', 'acme/repo/extra', 'acme/repo?x=1', 'acme/bad repo', 'acme/repo#hash', longOwner, longName]) {
+    assert.equal((await json('/api/repositories', { method: 'POST', body: JSON.stringify({ repository: bad }) })).status, 400, `POST ${bad}`);
+  }
+  for (const bad of ['%2e/repo', '%2e%2e/repo', 'acme/%2e', 'acme/%2e%2e', 'acme/bad%20repo', longOwner, longName]) {
+    assert.equal((await rawReq(url, { method: 'DELETE', path: `/api/repositories/${bad}` })).status, 400, `DELETE ${bad}`);
+  }
+  const valid = await json('/api/repositories', { method: 'POST', body: JSON.stringify({ repository: 'acme-org/my_repo.js' }) });
+  assert.equal(valid.status, 201);
+  assert.deepEqual(await valid.json(), { repository: 'acme-org/my_repo.js' });
+});
+
+test('returns 409 on POST /api/token when managedToken is configured', async t => {
+  const { json } = await startServer(t, { managedToken: 'ghp_managed_secret' });
+  const res = await json('/api/token', { method: 'POST', body: JSON.stringify({ token: 'ghp_override_attempt' }) });
+  const body = await res.json();
+  assert.equal(res.status, 409);
+  assert.equal(body.error, 'Token is managed by the deployment');
+  assert.equal(JSON.stringify(body).includes('ghp_managed_secret'), false);
+});
+
+test('caches decrypted persisted token by ciphertext, logs decrypt failure once, and reflects updates', async t => {
+  const db = memoryDb();
+  db.setSetting('github_token', 'corrupted-ciphertext');
+  let decryptCalls = 0;
+  const errMock = t.mock.method(console, 'error', () => {});
+  const { health, json } = await startServer(t, {
+    db, managedToken: '',
+    secrets: { encrypt: v => `enc:${v}`, decrypt: v => { decryptCalls += 1; if (!v.startsWith('enc:')) throw new Error('corrupt payload'); return v.slice(4); } }
+  });
+  assert.equal((await health()).configured, false);
+  assert.equal((await health()).configured, false);
+  assert.equal(decryptCalls, 1);
+  assert.equal(errMock.mock.callCount(), 1);
+  assert.match(String(errMock.mock.calls[0].arguments[0]), /corrupt payload/);
+  assert.equal((await json('/api/token', { method: 'POST', body: JSON.stringify({ token: 'ghp_valid' }) })).status, 200);
+  assert.equal((await health()).configured, true);
+  assert.equal((await health()).configured, true);
+  assert.equal(decryptCalls, 2);
+  db.setSetting('github_token', 'enc:ghp_external');
+  assert.equal((await health()).configured, true);
+  assert.equal(decryptCalls, 3);
+});
+
+test('parsePort validates port range and falls back to 4177 on invalid input', () => {
+  for (const [input, expected] of [[undefined, 4177], ['', 4177], ['abc', 4177], ['0', 4177], ['-1', 4177], ['65536', 4177], ['8080.5', 4177], ['Infinity', 4177], ['1', 1], [' 8080 ', 8080], ['65535', 65535]]) {
+    assert.equal(parsePort(input), expected, String(input));
+  }
 });
