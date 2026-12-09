@@ -1,6 +1,79 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PR Radar</title><link rel="stylesheet" href="/style.css"></head>
-<body><header><div><h1>PR Radar</h1><span id="summary">Loading…</span></div><div class="actions"><span id="freshness"></span><span id="quota"></span><button id="refresh">↻ Refresh</button><button id="settings">Settings</button></div></header>
-<main><div id="error" hidden></div><section id="tree"></section><section id="empty" hidden><h2>No repositories watched</h2><p>Add repositories in Settings to build your working tree.</p><button class="open-settings">Open settings</button></section></main>
-<dialog id="settingsDialog"><form method="dialog"><div class="dialog-head"><h2>Settings</h2><button value="cancel" class="icon">×</button></div></form><section><h3>GitHub token</h3><p>Fine-grained PAT needs read access to metadata, pull requests and checks. It is encrypted on disk.</p><form id="tokenForm"><input id="token" type="password" autocomplete="off" placeholder="github_pat_…" required><button>Save token</button></form><small id="tokenStatus"></small></section><section><h3>Repositories</h3><form id="searchForm"><input id="search" placeholder="Search accessible repositories" required><button>Search</button></form><div id="results"></div><div id="watched"></div></section></dialog>
-<script type="module" src="/app.js"></script></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PR Radar</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand"><h1>PR Radar</h1><span id="summary">Loading…</span></div>
+    <div class="actions">
+      <span id="freshness" data-time-kind="updated"></span>
+      <span id="quota"></span>
+      <button id="refresh" type="button">↻ Refresh</button>
+      <button id="settings" type="button">Settings</button>
+    </div>
+  </header>
+  <main>
+    <div id="connection" class="banner banner-warn" role="status" aria-live="polite" hidden></div>
+    <div id="error" class="banner banner-error" role="alert" hidden></div>
+    <section id="toolbar" class="toolbar" aria-label="Filter and sort pull requests" hidden>
+      <div class="chips" role="group" aria-label="Quick filters">
+        <button type="button" class="chip" data-filter="all" aria-pressed="true">All</button>
+        <button type="button" class="chip" data-filter="error" aria-pressed="false">Needs action</button>
+        <button type="button" class="chip" data-filter="attention" aria-pressed="false">Your review</button>
+        <button type="button" class="chip" data-filter="mine" aria-pressed="false">My PRs</button>
+        <button type="button" class="chip" data-toggle="hideDrafts" aria-pressed="false">Hide drafts</button>
+        <button type="button" class="chip" data-toggle="hideEmpty" aria-pressed="false">Hide empty</button>
+      </div>
+      <div class="toolbar-controls">
+        <input id="filterSearch" type="search" placeholder="Filter PRs… (/)" aria-label="Filter pull requests by title, number, author, branch, or repository">
+        <select id="sortSelect" aria-label="Sort pull requests">
+          <option value="priority">Sort: Priority</option>
+          <option value="updated">Sort: Updated</option>
+          <option value="number">Sort: Number</option>
+        </select>
+      </div>
+    </section>
+    <section id="tree" aria-label="Watched repositories"></section>
+    <section id="noMatches" class="empty-state" hidden>
+      <p>No pull requests match the current filters.</p>
+      <button id="resetFilters" type="button">Reset filters</button>
+    </section>
+    <section id="empty" class="empty-state" hidden>
+      <h2>No repositories watched</h2>
+      <p>Add repositories in Settings to build your working tree.</p>
+      <button class="open-settings" type="button">Open settings</button>
+    </section>
+  </main>
+  <dialog id="settingsDialog" aria-labelledby="settingsTitle">
+    <form method="dialog" class="dialog-head"><h2 id="settingsTitle">Settings</h2><button value="cancel" class="icon" aria-label="Close settings">×</button></form>
+    <section>
+      <h3>GitHub token</h3>
+      <p class="help">Fine-grained PAT needs read access to metadata, pull requests, and checks. It is encrypted on disk.</p>
+      <form id="tokenForm">
+        <input id="token" type="password" autocomplete="off" placeholder="github_pat_…" aria-label="GitHub personal access token" required>
+        <button id="tokenSubmit">Save token</button>
+      </form>
+      <small id="tokenStatus" class="status-note" aria-live="polite"></small>
+    </section>
+    <section>
+      <h3>Repositories</h3>
+      <form id="addRepoForm">
+        <input id="repoInput" placeholder="owner/repository" aria-label="Add repository by owner and name" required>
+        <button id="addRepoBtn">Add</button>
+      </form>
+      <small id="addRepoStatus" class="status-note" aria-live="polite"></small>
+      <form id="searchForm" class="search-form">
+        <input id="search" type="search" placeholder="Search accessible repositories" aria-label="Search accessible repositories" required>
+        <button id="searchBtn">Search</button>
+      </form>
+      <div id="results" aria-live="polite"></div>
+      <div id="watched"></div>
+    </section>
+  </dialog>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

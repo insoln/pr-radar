@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
-import { classify } from './classify.js';
+import { classify, reviewStatus } from './classify.js';
 import { fetchPullRequests, searchRepositories, viewer } from './github.js';
 import { createPoller, parsePollConfig } from './poller.js';
 import { secretStore } from './secrets.js';
@@ -54,6 +54,8 @@ function csrfProtection(req, res, next) {
   return next();
 }
 
+const parseStaleHours = (v, fb = 24) => { const n = Number(v ?? ''); return Number.isFinite(n) && n > 0 ? n : fb; };
+
 export function createDashboard({
   env = process.env,
   dataDir = env.DATA_DIR || path.join(root, 'data'),
@@ -62,6 +64,7 @@ export function createDashboard({
   secrets = secretStore(dataDir, env),
   db = (fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 }), openDb(path.join(dataDir, 'dashboard.sqlite'))),
   managedToken: rawManaged = env.GITHUB_TOKEN,
+  staleHours: rawStaleHours = env.STALE_PR_HOURS,
   github: ghOverrides,
   concurrency = 4,
   maxClients = 50,
@@ -70,6 +73,7 @@ export function createDashboard({
 } = {}) {
   const github = { viewer, fetchPullRequests, searchRepositories, ...ghOverrides };
   const managedToken = readManagedToken(rawManaged);
+  const staleHours = parseStaleHours(rawStaleHours, 24);
   const clients = new Set();
 
   let lastUpdate = db.getSetting('last_update');
@@ -112,10 +116,12 @@ export function createDashboard({
     poller.onClientDisconnect();
   };
 
-  function snapshot() {
+  function snapshot({ refreshing = poller.isRefreshing() } = {}) {
     const grouped = Object.fromEntries(db.repos().map(repo => [repo, []]));
-    for (const pr of db.allPrs()) grouped[pr.repo]?.push({ ...pr, status: classify(pr, now(), 24, viewerLogin) });
-    return { configured: Boolean(token()), viewerLogin, repos: grouped, lastUpdate, lastError, repoErrors: { ...repoErrors }, rateLimit };
+    for (const pr of db.allPrs()) {
+      grouped[pr.repo]?.push({ ...pr, status: classify(pr, now(), staleHours, viewerLogin), review: reviewStatus(pr, viewerLogin) });
+    }
+    return { configured: Boolean(token()), tokenManaged: Boolean(managedToken), refreshing, viewerLogin, repos: grouped, lastUpdate, lastError, repoErrors: { ...repoErrors }, rateLimit };
   }
 
   function send(client, data, req) {
@@ -124,9 +130,9 @@ export function createDashboard({
     catch { client.destroy(); return false; }
   }
 
-  function broadcast() {
+  function broadcast(overrides) {
     if (!clients.size) { lastBroadcastPayload = null; return; }
-    const payload = JSON.stringify(snapshot());
+    const payload = JSON.stringify(snapshot(overrides));
     if (payload === lastBroadcastPayload) return;
     lastBroadcastPayload = payload;
     const data = `data: ${payload}\n\n`;
@@ -173,7 +179,7 @@ export function createDashboard({
       repoErrors = {};
       lastError = error.message;
     } finally {
-      broadcast();
+      broadcast({ refreshing: false });
     }
     const activeLimit = passLimit ?? rateLimit;
     return isExhausted(activeLimit) ? { ok: true, retryAfterMs: resetMsOf(activeLimit) - now() } : true;
@@ -251,7 +257,7 @@ export function createDashboard({
     broadcast();
     res.status(204).end();
   });
-  app.post('/api/refresh', (_req, res) => { void poller.triggerRefresh(); res.status(202).json({ refreshing: true }); });
+  app.post('/api/refresh', (_req, res) => { const refreshing = Boolean(token()); if (refreshing) void poller.triggerRefresh(); res.status(202).json({ refreshing }); });
 
   function close(server, { forceConnections = false, shutdownTimeoutMs = 5000 } = {}) {
     return (closing ??= (async () => {
