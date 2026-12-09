@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
@@ -9,42 +10,30 @@ import { secretStore } from './secrets.js';
 import { managedToken as readManagedToken, resolveToken, tokenMutationError } from './token-policy.js';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SECURITY_HEADERS = {
-  'Content-Security-Policy': "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'",
+  'Content-Security-Policy': "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer'
 };
 
 export function parsePort(value, fallback = 4177) {
-  const text = String(value ?? '').trim();
-  if (!/^\d+$/.test(text)) return fallback;
-  const port = Number(text);
-  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : fallback;
+  const port = /^\d+$/.test(String(value ?? '').trim()) ? Number(String(value).trim()) : NaN;
+  return port >= 1 && port <= 65535 ? port : fallback;
 }
-
-function isValidRepository(repo) {
-  if (!REPO_PATTERN.test(repo)) return false;
-  const [owner, name] = repo.split('/');
-  return owner !== '.' && owner !== '..' && name !== '.' && name !== '..';
-}
-
+const isValidRepository = repo => /^[A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/.test(repo) && !repo.split('/').some(p => p === '.' || p === '..');
 function csrfProtection(req, res, next) {
-  if (req.method !== 'POST' && req.method !== 'DELETE') return next();
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  const deny = () => res.status(403).json({ error: 'Cross-site request blocked' });
   const fetchSite = req.get('sec-fetch-site');
-  if (fetchSite && fetchSite.toLowerCase() === 'cross-site') {
-    return res.status(403).json({ error: 'Cross-site request blocked' });
-  }
+  if (fetchSite !== undefined && fetchSite.trim().toLowerCase() !== 'same-origin') return deny();
   const origin = req.get('origin');
-  if (origin) {
-    let originHost;
-    try { originHost = new URL(origin).host; }
-    catch { return res.status(403).json({ error: 'Cross-site request blocked' }); }
-    const host = req.get('host');
-    if (!host || originHost.toLowerCase() !== host.toLowerCase()) {
-      return res.status(403).json({ error: 'Cross-site request blocked' });
-    }
+  if (origin !== undefined) {
+    let parsed;
+    try { parsed = new URL(origin); } catch { return deny(); }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return deny();
+    const host = (req.get('host') || '').trim().toLowerCase().replace(parsed.protocol === 'https:' ? /:443$/ : /:80$/, '');
+    if (!host || parsed.host.toLowerCase() !== host) return deny();
   }
   return next();
 }
@@ -54,8 +43,8 @@ export function createDashboard({
   dataDir = env.DATA_DIR || path.join(root, 'data'),
   publicDir = path.join(root, 'public'),
   now = Date.now,
-  db = openDb(path.join(dataDir, 'dashboard.sqlite')),
   secrets = secretStore(dataDir, env),
+  db = (fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 }), openDb(path.join(dataDir, 'dashboard.sqlite'))),
   managedToken: rawManaged = env.GITHUB_TOKEN,
   github: ghOverrides,
   ...pollerOpts
@@ -71,39 +60,20 @@ export function createDashboard({
   let managedTokenValidated = false;
   let closing = null;
 
-  let cachedPersistedToken = null;
-  let persistedTokenLoaded = false;
-  let decryptWarned = false;
-
-  const invalidateTokenCache = () => {
-    cachedPersistedToken = null;
-    persistedTokenLoaded = false;
-    decryptWarned = false;
-  };
+  let cachedRaw, cachedToken, warnedRaw;
   const persistedToken = () => {
-    if (persistedTokenLoaded) return cachedPersistedToken;
     const raw = db.getSetting('github_token');
-    if (!raw) {
-      cachedPersistedToken = null;
-      persistedTokenLoaded = true;
-      return null;
-    }
+    if (!raw) return (cachedRaw = cachedToken = warnedRaw = undefined, null);
+    if (raw === cachedRaw) return cachedToken;
     try {
-      cachedPersistedToken = secrets.decrypt(raw);
-      persistedTokenLoaded = true;
-      decryptWarned = false;
-      return cachedPersistedToken;
+      cachedToken = secrets.decrypt(raw);
+      return (cachedRaw = raw, warnedRaw = undefined, cachedToken);
     } catch (error) {
-      if (!decryptWarned) {
-        decryptWarned = true;
-        console.error(`Failed to decrypt persisted GitHub token: ${error.message}`);
-      }
-      cachedPersistedToken = null;
-      persistedTokenLoaded = true;
-      return null;
+      if (warnedRaw !== raw) { warnedRaw = raw; console.error(`Failed to decrypt persisted GitHub token: ${error.message}`); }
+      return (cachedRaw = raw, cachedToken = null);
     }
   };
-  const token = () => (managedToken ? resolveToken(managedToken, null) : resolveToken(managedToken, persistedToken()));
+  const token = () => resolveToken(managedToken, managedToken ? null : persistedToken());
   const dropClient = client => { if (clients.delete(client)) poller.onClientDisconnect(); };
   const isClosed = (res, req) => res.writableEnded || res.destroyed || res.closed || Boolean(req?.destroyed);
 
@@ -162,13 +132,8 @@ export function createDashboard({
   app.use('/api', csrfProtection);
   app.use(express.json({ limit: '32kb' }));
   app.use((err, _req, res, next) => {
-    if (!err) return next();
-    if (err.type === 'entity.too.large' || err.status === 413) {
-      return res.status(413).json({ error: 'Request body too large' });
-    }
-    if (err.type === 'entity.parse.failed' || err instanceof SyntaxError) {
-      return res.status(400).json({ error: 'Invalid JSON body' });
-    }
+    if (err.type === 'entity.too.large' || err.status === 413) return res.status(413).json({ error: 'Request body too large' });
+    if (err.type === 'entity.parse.failed' || err instanceof SyntaxError) return res.status(400).json({ error: 'Invalid JSON body' });
     return next(err);
   });
   app.use(express.static(publicDir));
@@ -197,7 +162,6 @@ export function createDashboard({
       viewerLogin = identity.viewer.login;
       db.setSetting('github_token', secrets.encrypt(pat));
       db.setSetting('viewer_login', viewerLogin);
-      invalidateTokenCache();
       rateLimit = identity.rateLimit;
       lastError = null;
       res.json({ login: viewerLogin });

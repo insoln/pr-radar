@@ -2,76 +2,45 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const IV_LENGTH = 12;
-const TAG_LENGTH = 16;
-const MIN_CIPHERTEXT_BYTES = IV_LENGTH + TAG_LENGTH;
-const V2_PREFIX = 'v2:';
-const SCRYPT_SALT = 'pr-radar:token-key:v2';
-
 function loadOrCreateFileKey(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const keyPath = path.join(dataDir, '.token-key');
   try {
-    const generated = crypto.randomBytes(32);
-    fs.writeFileSync(keyPath, generated, { mode: 0o600, flag: 'wx' });
-    return generated;
+    const key = crypto.randomBytes(32);
+    fs.writeFileSync(keyPath, key, { mode: 0o600, flag: 'wx' });
+    return key;
   } catch (error) {
     if (error?.code !== 'EEXIST') throw error;
-    const existing = fs.readFileSync(keyPath);
-    if (existing.length !== 32) throw new Error('Invalid token key length');
-    return existing;
+    const key = fs.readFileSync(keyPath);
+    if (key.length !== 32) throw new Error('Invalid token key length');
+    return key;
   }
-}
-
-function decodePayload(encoded) {
-  if (!encoded || encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
-    throw new Error('Invalid encrypted payload');
-  }
-  const bytes = Buffer.from(encoded, 'base64');
-  if (bytes.length < MIN_CIPHERTEXT_BYTES) {
-    throw new Error('Invalid encrypted payload');
-  }
-  return bytes;
-}
-
-function decryptBytes(bytes, key) {
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, bytes.subarray(0, IV_LENGTH));
-  decipher.setAuthTag(bytes.subarray(IV_LENGTH, MIN_CIPHERTEXT_BYTES));
-  return Buffer.concat([decipher.update(bytes.subarray(MIN_CIPHERTEXT_BYTES)), decipher.final()]).toString('utf8');
 }
 
 export function secretStore(dataDir, env = process.env) {
-  const dashboardSecret = env?.DASHBOARD_SECRET;
-  let encryptKey;
-  let legacyKey;
-  let v2Key = null;
-  let prefix = '';
-
-  if (dashboardSecret) {
-    v2Key = crypto.scryptSync(dashboardSecret, SCRYPT_SALT, 32);
-    legacyKey = crypto.createHash('sha256').update(dashboardSecret).digest();
-    encryptKey = v2Key;
-    prefix = V2_PREFIX;
-  } else {
-    encryptKey = loadOrCreateFileKey(dataDir);
-    legacyKey = encryptKey;
-  }
+  const secret = env?.DASHBOARD_SECRET;
+  const v2Key = secret ? crypto.scryptSync(secret, 'pr-radar:token-key:v2', 32, { N: 16384, r: 8, p: 1 }) : null;
+  const legacyKey = secret ? crypto.createHash('sha256').update(secret).digest() : loadOrCreateFileKey(dataDir);
+  const encryptKey = v2Key ?? legacyKey;
 
   return {
     encrypt(value) {
-      const iv = crypto.randomBytes(IV_LENGTH);
+      const iv = crypto.randomBytes(12);
       const cipher = crypto.createCipheriv('aes-256-gcm', encryptKey, iv);
       const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
-      return `${prefix}${Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString('base64')}`;
+      return `${v2Key ? 'v2:' : ''}${Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString('base64')}`;
     },
     decrypt(value) {
       if (!value) return null;
       if (typeof value !== 'string') throw new Error('Invalid encrypted payload');
-      if (value.startsWith(V2_PREFIX)) {
-        if (!v2Key) throw new Error('Cannot decrypt v2 payload without DASHBOARD_SECRET');
-        return decryptBytes(decodePayload(value.slice(V2_PREFIX.length)), v2Key);
-      }
-      return decryptBytes(decodePayload(value), legacyKey);
+      const isV2 = value.startsWith('v2:');
+      if (isV2 && !v2Key) throw new Error('Cannot decrypt v2 payload without DASHBOARD_SECRET');
+      const encoded = isV2 ? value.slice(3) : value;
+      const bytes = Buffer.from(encoded, 'base64');
+      if (bytes.length < 28 || bytes.toString('base64') !== encoded) throw new Error('Invalid encrypted payload');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', isV2 ? v2Key : legacyKey, bytes.subarray(0, 12));
+      decipher.setAuthTag(bytes.subarray(12, 28));
+      return Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString('utf8');
     }
   };
 }
