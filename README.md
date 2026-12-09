@@ -94,12 +94,8 @@ spec:
             capabilities:
               drop: ["ALL"]
           resources:
-            requests:
-              cpu: 50m
-              memory: 64Mi
-            limits:
-              cpu: 500m
-              memory: 256Mi
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
           ports:
             - name: http
               containerPort: 4177
@@ -117,10 +113,10 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /app/data
+            - name: tmp
+              mountPath: /tmp
           startupProbe:
             httpGet: { path: /health, port: http }
-            failureThreshold: 30
-            periodSeconds: 2
           readinessProbe:
             httpGet: { path: /health, port: http }
           livenessProbe:
@@ -129,6 +125,8 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: pr-radar-data
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
 ```
 
 Never commit real Secret values or your cluster-specific TLS/auth configuration.
