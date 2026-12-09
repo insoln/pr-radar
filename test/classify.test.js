@@ -28,3 +28,51 @@ test('team review request is not treated as personal',()=>{
   const pr={...base,reviewDecision:'REVIEW_REQUIRED',reviewRequests:[{type:'team',login:'example/backend'}]};
   assert.equal(reviewStatus(pr,'insoln').level,'requested');
 });
+test('ciState NONE does not block ready PRs when merge state is clean',()=>{
+  const result=classify({...base,ciState:'NONE'},now);
+  assert.equal(result.level,'ready');
+  assert.deepEqual(result.reasons,[]);
+});
+test('ciState NONE still waits when mergeStateStatus is BLOCKED',()=>{
+  const result=classify({...base,ciState:'NONE',mergeStateStatus:'BLOCKED'},now);
+  assert.equal(result.level,'waiting');
+  assert.deepEqual(result.reasons,['GitHub reports blocked']);
+});
+test('ciState EXPECTED and undefined still wait for checks expected',()=>{
+  assert.deepEqual(classify({...base,ciState:'EXPECTED'},now).reasons,['checks expected']);
+  const {ciState:_unused,...withoutCi}=base;
+  assert.deepEqual(classify(withoutCi,now).reasons,['checks expected']);
+});
+test('mergeStateStatus UNSTABLE and HAS_HOOKS classify as waiting',()=>{
+  const unstable=classify({...base,mergeStateStatus:'UNSTABLE'},now);
+  assert.equal(unstable.level,'waiting');
+  assert.deepEqual(unstable.reasons,['checks unstable']);
+  const hooks=classify({...base,mergeStateStatus:'HAS_HOOKS'},now);
+  assert.equal(hooks.level,'waiting');
+  assert.deepEqual(hooks.reasons,['pre-receive hooks pending']);
+});
+test('draft PR stays muted even with failing CI or merge conflicts',()=>{
+  const result=classify({...base,isDraft:true,ciState:'FAILURE',mergeable:'CONFLICTING'},now);
+  assert.equal(result.level,'muted');
+  assert.equal(result.label,'Draft');
+  assert.deepEqual(result.reasons,['draft','CI failure','merge conflict']);
+});
+test('attention preserves waiting reasons without duplicating review title',()=>{
+  const pr={
+    ...base,
+    reviewDecision:'REVIEW_REQUIRED',
+    reviewRequests:[{type:'user',login:'insoln'}],
+    ciState:'PENDING',
+    mergeStateStatus:'BEHIND',
+    unresolvedThreads:2
+  };
+  const result=classify(pr,now,24,'insoln');
+  assert.equal(result.level,'attention');
+  assert.equal(result.label,'Needs your review');
+  assert.deepEqual(result.reasons,[
+    'Review requested from @insoln',
+    'CI running',
+    'branch behind base',
+    '2 unresolved threads'
+  ]);
+});

@@ -28,17 +28,19 @@ export function classify(pr, now = Date.now(), staleHours = 24, viewerLogin = nu
   if (FAILURE.has(ci)) reasons.push(`CI ${ci.toLowerCase()}`);
   if (merge === 'CONFLICTING' || state === 'DIRTY') reasons.push('merge conflict');
   if (review === 'CHANGES_REQUESTED') reasons.push('changes requested');
+  if (pr.isDraft) return { level: 'muted', label: 'Draft', reasons: ['draft', ...reasons] };
   if (reasons.length) return { level: 'error', label: 'Needs action', reasons };
 
-  if (pr.isDraft) return { level: 'muted', label: 'Draft', reasons: ['draft'] };
-  if (personalReview.level === 'attention') return { level: 'attention', label: 'Needs your review', reasons: [personalReview.title] };
-
-  if (review === 'REVIEW_REQUIRED') reasons.push(personalReview.title);
+  if (personalReview.level === 'attention') reasons.push(personalReview.title);
+  else if (review === 'REVIEW_REQUIRED') reasons.push(personalReview.title);
   if (ci === 'PENDING' || ci === 'EXPECTED') reasons.push(ci === 'PENDING' ? 'CI running' : 'checks expected');
   if (merge === 'UNKNOWN' || state === 'UNKNOWN') reasons.push('merge state unknown');
   if (state === 'BEHIND') reasons.push('branch behind base');
   if (state === 'BLOCKED') reasons.push('GitHub reports blocked');
+  if (state === 'UNSTABLE') reasons.push('checks unstable');
+  if (state === 'HAS_HOOKS') reasons.push('pre-receive hooks pending');
   if (pr.unresolvedThreads > 0) reasons.push(`${pr.unresolvedThreads} unresolved thread${pr.unresolvedThreads === 1 ? '' : 's'}`);
+  if (personalReview.level === 'attention') return { level: 'attention', label: 'Needs your review', reasons };
   if (reasons.length) return { level: 'waiting', label: 'Waiting', reasons };
 
   const activity = new Date(pr.updatedAt).getTime();
