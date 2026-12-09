@@ -9,16 +9,20 @@ import { secretStore } from './secrets.js';
 import { managedToken as readManagedToken, resolveToken, tokenMutationError } from './token-policy.js';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const resetMsOf = rl => (rl?.resetAt == null ? NaN : typeof rl.resetAt === 'number' ? rl.resetAt : Date.parse(String(rl.resetAt)));
 
 async function runWithConcurrency(items, limit, worker) {
-  let index = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (index < items.length) {
-      const item = items[index++];
-      await worker(item);
-    }
-  });
-  await Promise.all(workers);
+  let i = 0;
+  const n = Math.min(Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : 4, items.length);
+  await Promise.all(Array.from({ length: n }, async () => { while (i < items.length) await worker(items[i++]); }));
+}
+
+function pickRateLimit(cur, next) {
+  if (!next) return cur;
+  if (!cur) return next;
+  const a = resetMsOf(cur), b = resetMsOf(next);
+  if (Number.isFinite(a) && Number.isFinite(b) && a !== b) return b > a ? next : cur;
+  return typeof next.remaining === 'number' && typeof cur.remaining === 'number' && next.remaining > cur.remaining ? cur : next;
 }
 
 export function createDashboard({
@@ -37,13 +41,9 @@ export function createDashboard({
 } = {}) {
   const github = { viewer, fetchPullRequests, searchRepositories, ...ghOverrides };
   const managedToken = readManagedToken(rawManaged);
-  const fetchConcurrency = Number.isFinite(concurrency) && concurrency >= 1 ? Math.floor(concurrency) : 4;
-  const maxSseClients = Number.isFinite(maxClients) && maxClients >= 1 ? Math.floor(maxClients) : 50;
-  const heartbeatMs = Number.isFinite(sseHeartbeatMs) && sseHeartbeatMs > 0 ? sseHeartbeatMs : 0;
   const clients = new Set();
 
   let lastUpdate = db.getSetting('last_update');
-  let topLevelError = null;
   let repoErrors = {};
   let lastError = null;
   let rateLimit = null;
@@ -56,42 +56,19 @@ export function createDashboard({
   const persistedToken = () => { try { return secrets.decrypt(db.getSetting('github_token')); } catch { return null; } };
   const token = () => resolveToken(managedToken, persistedToken());
   const isClosed = (res, req) => res.writableEnded || res.destroyed || res.closed || Boolean(req?.destroyed);
-
-  function summarizeErrors() {
-    const entries = Object.entries(repoErrors);
-    if (entries.length) return entries.map(([r, m]) => `${r}: ${m}`).join('; ');
-    return topLevelError;
-  }
-
-  function isRepoWatched(repo) {
-    if (typeof db.hasRepo === 'function') return db.hasRepo(repo);
-    const target = repo.toLowerCase();
-    return db.repos().some(r => r.toLowerCase() === target);
-  }
-
-  function stopHeartbeat() {
-    if (heartbeatTimer) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
-    }
-  }
-
-  function startHeartbeat() {
-    if (heartbeatTimer || !heartbeatMs) return;
-    heartbeatTimer = setInterval(() => {
-      for (const client of [...clients]) if (!send(client, ': ping\n\n')) dropClient(client);
-    }, heartbeatMs);
+  const isWatched = repo => (db.hasRepo ? db.hasRepo(repo) : db.repos().some(r => r.toLowerCase() === repo.toLowerCase()));
+  const formatErrors = errs => Object.entries(errs).map(([r, m]) => `${r}: ${m}`).join('; ') || null;
+  const isExhausted = rl => rl?.remaining === 0 && resetMsOf(rl) > now();
+  const stopHeartbeat = () => { if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; } };
+  const startHeartbeat = () => {
+    if (heartbeatTimer || !(Number.isFinite(sseHeartbeatMs) && sseHeartbeatMs > 0)) return;
+    heartbeatTimer = setInterval(() => { for (const c of [...clients]) if (!send(c, ': ping\n\n')) dropClient(c); }, sseHeartbeatMs);
     heartbeatTimer.unref?.();
-  }
-
+  };
   const dropClient = client => {
-    if (clients.delete(client)) {
-      if (!clients.size) {
-        stopHeartbeat();
-        lastBroadcastPayload = null;
-      }
-      poller.onClientDisconnect();
-    }
+    if (!clients.delete(client)) return;
+    if (!clients.size) { stopHeartbeat(); lastBroadcastPayload = null; }
+    poller.onClientDisconnect();
   };
 
   function snapshot() {
@@ -117,16 +94,10 @@ export function createDashboard({
 
   async function refresh() {
     if (!token()) return false;
-    topLevelError = null;
-    repoErrors = {};
-    lastError = null;
-    let passRateLimit = null;
+    let passLimit = null;
     const recordRateLimit = next => {
-      if (!next) return;
-      if (!passRateLimit || (typeof next.remaining === 'number' && typeof passRateLimit.remaining === 'number' ? next.remaining <= passRateLimit.remaining : true)) {
-        passRateLimit = next;
-      }
-      rateLimit = passRateLimit;
+      passLimit = pickRateLimit(passLimit, next);
+      rateLimit = pickRateLimit(rateLimit, next);
     };
     try {
       if (!viewerLogin || (managedToken && !managedTokenValidated)) {
@@ -139,39 +110,32 @@ export function createDashboard({
       const repos = db.repos();
       const errorsByRepo = new Map();
       let succeeded = 0;
-      await runWithConcurrency(repos, fetchConcurrency, async repo => {
-        if (!isRepoWatched(repo)) return;
+      await runWithConcurrency(repos, concurrency, async repo => {
+        if (!isWatched(repo) || isExhausted(passLimit)) return;
         try {
           const result = await github.fetchPullRequests(token(), repo);
           recordRateLimit(result.rateLimit);
-          if (!isRepoWatched(repo)) return;
+          if (!isWatched(repo)) return;
           db.replacePrs(repo, result.prs);
           succeeded += 1;
         } catch (error) {
-          if (isRepoWatched(repo)) errorsByRepo.set(repo, error.message);
+          if (isWatched(repo)) errorsByRepo.set(repo, error.message);
         }
       });
-      repoErrors = Object.fromEntries(repos.filter(r => errorsByRepo.has(r)).map(r => [r, errorsByRepo.get(r)]));
-      lastError = summarizeErrors();
+      repoErrors = Object.fromEntries(repos.filter(r => errorsByRepo.has(r) && isWatched(r)).map(r => [r, errorsByRepo.get(r)]));
+      lastError = formatErrors(repoErrors);
       if (!repos.length || succeeded > 0) {
         lastUpdate = new Date(now()).toISOString();
         db.setSetting('last_update', lastUpdate);
       }
     } catch (error) {
-      topLevelError = error.message;
       repoErrors = {};
-      lastError = summarizeErrors();
+      lastError = error.message;
     } finally {
       broadcast();
     }
-    if (rateLimit?.remaining === 0 && rateLimit?.resetAt) {
-      const resetMs = typeof rateLimit.resetAt === 'number' ? rateLimit.resetAt : Date.parse(String(rateLimit.resetAt));
-      if (Number.isFinite(resetMs)) {
-        const retryAfterMs = resetMs - now();
-        if (retryAfterMs > 0) return { ok: true, retryAfterMs };
-      }
-    }
-    return true;
+    const activeLimit = passLimit ?? rateLimit;
+    return isExhausted(activeLimit) ? { ok: true, retryAfterMs: resetMsOf(activeLimit) - now() } : true;
   }
 
   const poller = createPoller({ ...pollerOpts, ...parsePollConfig(env, pollerOpts), refresh, initialLastRefreshAt: lastUpdate, now });
@@ -180,26 +144,16 @@ export function createDashboard({
   app.use(express.static(publicDir));
 
   app.get('/health', (_req, res) => {
-    try {
-      db.ping?.();
-    } catch {
-      return res.status(503).json({ ok: false, error: 'Database unavailable' });
-    }
+    try { db.ping?.(); } catch { return res.status(503).json({ ok: false, error: 'Database unavailable' }); }
     res.json({
       ok: true, configured: Boolean(token()), lastUpdate, refreshing: poller.isRefreshing(), clients: clients.size, polling: poller.mode()
     });
   });
   app.get('/api/state', (_req, res) => res.json(snapshot()));
   app.get('/api/events', (req, res) => {
-    if (clients.size >= maxSseClients) {
-      return res.status(503).json({ error: 'Too many active event streams' });
-    }
-    res.set({
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no'
-    });
+    if (closing) return res.status(503).json({ error: 'Server shutting down' });
+    if (clients.size >= (Number.isFinite(maxClients) && maxClients >= 1 ? Math.floor(maxClients) : 50)) return res.status(503).json({ error: 'Too many active event streams' });
+    res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
     res.flushHeaders();
     const payload = JSON.stringify(snapshot());
     if (!send(res, `data: ${payload}\n\n`, req)) return;
@@ -222,7 +176,6 @@ export function createDashboard({
       db.setSetting('github_token', secrets.encrypt(pat));
       db.setSetting('viewer_login', viewerLogin);
       rateLimit = identity.rateLimit;
-      topLevelError = null;
       repoErrors = {};
       lastError = null;
       res.json({ login: viewerLogin });
@@ -231,24 +184,20 @@ export function createDashboard({
   });
   app.get('/api/repositories/search', async (req, res) => {
     if (!token()) return res.status(401).json({ error: 'Configure a token first' });
-    try { const data = await github.searchRepositories(token(), String(req.query.q || '')); rateLimit = data.rateLimit; res.json(data.search.nodes); }
+    try { const data = await github.searchRepositories(token(), String(req.query.q || '')); rateLimit = pickRateLimit(rateLimit, data.rateLimit); res.json(data.search.nodes); }
     catch (error) { res.status(502).json({ error: error.message }); }
   });
   app.post('/api/repositories', (req, res) => {
     const repo = String(req.body.repository || '').trim();
     if (!/^[^/]+\/[^/]+$/.test(repo)) return res.status(400).json({ error: 'Use owner/repository' });
-    db.addRepo(repo);
-    res.status(201).json({ repository: repo });
+    res.status(201).json({ repository: db.addRepo(repo) || repo });
     if (token()) void poller.triggerRefresh(); else broadcast();
   });
   app.delete('/api/repositories/:owner/:name', (req, res) => {
     const target = `${req.params.owner}/${req.params.name}`;
     db.removeRepo(target);
-    const targetLower = target.toLowerCase();
-    for (const key of Object.keys(repoErrors)) {
-      if (key.toLowerCase() === targetLower) delete repoErrors[key];
-    }
-    lastError = summarizeErrors();
+    const matched = Object.keys(repoErrors).filter(k => k.toLowerCase() === target.toLowerCase());
+    if (matched.length) { matched.forEach(k => delete repoErrors[k]); lastError = formatErrors(repoErrors); }
     broadcast();
     res.status(204).end();
   });
@@ -260,23 +209,16 @@ export function createDashboard({
       const stopDone = poller.stop();
       for (const client of [...clients]) { dropClient(client); client.end(); }
       if (server) {
-        let shutdownTimer = null;
         const closed = new Promise(resolve => server.close(resolve));
-        if (forceConnections) {
-          server.closeAllConnections?.();
-        } else {
+        let timer = null;
+        if (forceConnections) server.closeAllConnections?.();
+        else {
           server.closeIdleConnections?.();
-          if (Number.isFinite(shutdownTimeoutMs) && shutdownTimeoutMs > 0) {
-            shutdownTimer = setTimeout(() => { server.closeAllConnections?.(); }, shutdownTimeoutMs);
-            shutdownTimer.unref?.();
-          }
+          if (Number.isFinite(shutdownTimeoutMs) && shutdownTimeoutMs > 0) (timer = setTimeout(() => server.closeAllConnections?.(), shutdownTimeoutMs)).unref?.();
         }
-        try {
-          await closed;
-        } finally {
-          if (shutdownTimer) clearTimeout(shutdownTimer);
-        }
+        try { await closed; } finally { clearTimeout(timer); }
       }
+      stopHeartbeat();
       await stopDone;
       db.close();
     })());

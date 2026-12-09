@@ -187,44 +187,31 @@ test('handles skipped refresh (false), thrown errors, STALE_AFTER_MS=0, and >32-
 });
 
 test('respects { ok, retryAfterMs } rate-limit backoff and clears it once passed or on manual refresh success', async t => {
-  let calls = 0;
-  let nextReturn = { ok: true, retryAfterMs: 300_000 };
-  const { clock, poller } = setup(t, {
-    pollIntervalMs: 60_000,
-    staleAfterMs: 60_000,
-    refresh: async () => (++calls, nextReturn)
-  });
+  let calls = 0, nextReturn = { ok: true, retryAfterMs: 300_000 };
+  const { clock, poller } = setup(t, { refresh: async () => (++calls, nextReturn) });
 
-  // Initial connect triggers refresh #1 which signals 5-minute backoff
   assert.equal(poller.onClientConnect(), true);
   await flush();
-  assert.equal(calls, 1);
-  assert.equal(clock.pending()[0].delay, 300_000);
+  assert.deepEqual([calls, clock.pending()[0].delay], [1, 300_000]);
 
-  // Even after pollIntervalMs / staleAfterMs, automatic polling and reconnects respect backoff
   await clock.advance(120_000);
   assert.equal(calls, 1);
   poller.onClientDisconnect();
   assert.equal(poller.onClientConnect(), false);
   assert.equal(clock.pending()[0].delay, 180_000);
 
-  // Once backoff expires, automatic poll runs and returns to normal pollIntervalMs
   nextReturn = true;
   await clock.advance(179_999);
   assert.equal(calls, 1);
   await clock.advance(1);
-  assert.equal(calls, 2);
-  assert.equal(clock.pending()[0].delay, 60_000);
+  assert.deepEqual([calls, clock.pending()[0].delay], [2, 60_000]);
 
-  // Set backoff again, then verify manual triggerRefresh() success without backoff clears it
   nextReturn = { ok: true, retryAfterMs: 240_000 };
   await clock.advance(60_000);
-  assert.equal(calls, 3);
-  assert.equal(clock.pending()[0].delay, 240_000);
+  assert.deepEqual([calls, clock.pending()[0].delay], [3, 240_000]);
 
   nextReturn = { ok: true };
   await clock.advance(10_000);
   assert.equal(await poller.triggerRefresh(), true);
-  assert.equal(calls, 4);
-  assert.equal(clock.pending()[0].delay, 60_000);
+  assert.deepEqual([calls, clock.pending()[0].delay], [4, 60_000]);
 });
